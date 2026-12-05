@@ -39,6 +39,9 @@ pub struct ProfileCoordinator {
     next_serial: u64,
     applying: Option<ApplyToken>,
     pending_apply: bool,
+    /// The profile the daemon last confirmed running. A failed apply makes
+    /// the daemon roll back to it, so the selection returns there too.
+    applied_id: Option<String>,
 }
 
 impl ProfileCoordinator {
@@ -63,6 +66,7 @@ impl ProfileCoordinator {
             next_serial: 0,
             applying: None,
             pending_apply: false,
+            applied_id: None,
         }
     }
 
@@ -113,6 +117,9 @@ impl ProfileCoordinator {
             return false;
         }
         self.operation_serials.remove(id);
+        if self.applied_id.as_deref() == Some(id) {
+            self.applied_id = None;
+        }
         if self.active_id == id {
             self.active_id = fallback_active.into();
         }
@@ -205,6 +212,26 @@ impl ProfileCoordinator {
         }
         ApplyCompletion { current, next }
     }
+
+    /// Remember that the daemon is running `id`.
+    pub fn record_applied(&mut self, id: &str) {
+        self.applied_id = Some(id.into());
+    }
+
+    /// After `token` failed and the daemon rolled back, make the profile it
+    /// kept active again. Nothing changes when newer intent is in flight,
+    /// the user already moved on, or no other known profile exists.
+    pub fn revert_failed_apply(&mut self, token: &ApplyToken) -> Option<String> {
+        if self.applying.is_some() || self.active_id != token.id {
+            return None;
+        }
+        let applied = self.applied_id.clone()?;
+        if applied == token.id || !self.profile_revisions.contains_key(&applied) {
+            return None;
+        }
+        self.active_id = applied.clone();
+        Some(applied)
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +269,61 @@ mod tests {
         assert!(coordinator.remove_profile("custom", "a", "a"));
         assert_eq!(coordinator.active_id(), "a");
         assert_eq!(coordinator.editing_id(), "a");
+    }
+
+    #[test]
+    fn failed_apply_returns_to_the_profile_the_daemon_kept() {
+        let mut coordinator = coordinator();
+        coordinator.record_applied("a");
+        assert!(coordinator.activate("b"));
+        let Some(token) = coordinator.request_apply(false) else {
+            panic!("apply must start")
+        };
+        assert_eq!(coordinator.complete_apply(&token, false).next, None);
+
+        assert_eq!(coordinator.revert_failed_apply(&token), Some("a".into()));
+        assert_eq!(coordinator.active_id(), "a");
+    }
+
+    #[test]
+    fn failed_apply_keeps_selection_without_a_known_alternative() {
+        let mut coordinator = coordinator();
+        assert!(coordinator.activate("b"));
+        let token = coordinator.request_apply(false).unwrap();
+        coordinator.complete_apply(&token, false);
+        // Nothing confirmed yet.
+        assert_eq!(coordinator.revert_failed_apply(&token), None);
+        assert_eq!(coordinator.active_id(), "b");
+
+        // A failed edit of the confirmed profile has nothing to return to.
+        coordinator.record_applied("b");
+        let token = coordinator.request_apply(false).unwrap();
+        coordinator.complete_apply(&token, false);
+        assert_eq!(coordinator.revert_failed_apply(&token), None);
+
+        // A removed profile cannot be returned to.
+        coordinator.record_applied("custom");
+        assert!(coordinator.remove_profile("custom", "a", "a"));
+        let token = coordinator.request_apply(false).unwrap();
+        coordinator.complete_apply(&token, false);
+        assert_eq!(coordinator.revert_failed_apply(&token), None);
+        assert_eq!(coordinator.active_id(), "b");
+    }
+
+    #[test]
+    fn failed_apply_never_overrides_newer_intent() {
+        let mut coordinator = coordinator();
+        coordinator.record_applied("a");
+        assert!(coordinator.activate("b"));
+        let first = coordinator.request_apply(false).unwrap();
+        assert!(coordinator.activate("custom"));
+        assert!(coordinator.request_apply(false).is_none());
+        let completion = coordinator.complete_apply(&first, false);
+        assert!(!completion.current);
+        assert!(completion.next.is_some());
+
+        assert_eq!(coordinator.revert_failed_apply(&first), None);
+        assert_eq!(coordinator.active_id(), "custom");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::AdwDialogExt;
-use z13helper_client::Client;
+use z13helper_client::{Client, DaemonError};
 use z13helper_core::{ApplyRequest, Command, Config, ControllerAction};
 
 use crate::controller::ControllerCapture;
@@ -362,9 +362,10 @@ impl AppState {
                 let Ok(status) = result else {
                     return;
                 };
+                let active_id = state.active_profile_id();
                 let expected = {
                     let config = state.config.borrow();
-                    let Some(profile) = config.find(&state.active_profile_id()) else {
+                    let Some(profile) = config.find(&active_id) else {
                         return;
                     };
                     ApplyRequest::from_profile(profile, config.disable_high_power_fan_protection)
@@ -378,6 +379,8 @@ impl AppState {
                         "daemon is not running the active profile; reapplying"
                     );
                     state.apply_active();
+                } else {
+                    state.coordinator.borrow_mut().record_applied(&active_id);
                 }
             },
         );
@@ -401,6 +404,11 @@ impl AppState {
                     .coordinator
                     .borrow_mut()
                     .complete_apply(&worker_token, on_battery);
+                if let Some(Ok(_)) = &result {
+                    done.coordinator
+                        .borrow_mut()
+                        .record_applied(&worker_token.id);
+                }
                 match result {
                     Some(Ok(response)) if completion.current => {
                         {
@@ -418,7 +426,10 @@ impl AppState {
                             done.report_error(&response.warnings.join(" · "));
                         }
                     }
-                    Some(Err(error)) => done.report_error(&error.to_string()),
+                    Some(Err(error)) => {
+                        done.report_error(&error.to_string());
+                        done.revert_failed_apply(&worker_token, &error);
+                    }
                     None => {}
                 }
                 if let Some(next) = completion.next {
@@ -426,6 +437,25 @@ impl AppState {
                 }
             },
         );
+    }
+
+    /// A refused apply leaves the daemon on the profile it was running, so
+    /// show that profile as active instead of the one that failed. Skipped
+    /// when the outcome is unknown and the apply may still have landed.
+    fn revert_failed_apply(self: &Rc<Self>, token: &ApplyToken, error: &DaemonError) {
+        if matches!(
+            error,
+            DaemonError::Timeout | DaemonError::OutcomeUnknown { .. }
+        ) {
+            return;
+        }
+        let Some(applied) = self.coordinator.borrow_mut().revert_failed_apply(token) else {
+            return;
+        };
+        tracing::info!(failed = %token.id, %applied, "apply failed; returning to running profile");
+        self.config.borrow_mut().active_profile = applied;
+        self.save_config();
+        self.notify_active_profile();
     }
 
     pub fn report_error(&self, message: &str) {
