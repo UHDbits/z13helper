@@ -28,6 +28,11 @@ const STRIX_HALO_POWER_LIMIT_SETTLE_INTERVAL: Duration = Duration::from_millis(2
 // The BIOS lands asus-armoury PPT writes in the SMU up to ~1.2 s later, so
 // limits must hold this long before an apply counts as verified.
 const STRIX_HALO_POWER_LIMIT_HOLD: Duration = Duration::from_millis(1500);
+// After a platform-profile change the BIOS keeps rewriting limits in steps
+// for ~3 s (measured on battery when entering quiet). Resends start within
+// this window; the worst case stays near the former three-attempt bound.
+const STRIX_HALO_POWER_LIMIT_RESEND_WINDOW: Duration = Duration::from_secs(5);
+const STRIX_HALO_POWER_LIMIT_RESEND_BACKOFF: Duration = Duration::from_millis(500);
 const ARMOURY_PPT: [&str; 3] = ["ppt_pl1_spl", "ppt_pl2_sppt", "ppt_pl3_fppt"];
 
 #[derive(Clone, Debug)]
@@ -422,10 +427,8 @@ impl Sysfs {
             ),
         ];
 
-        let mut last_error = String::from("SMU power-limit verification failed");
-        let mut capped_fast_ok = false;
-        for attempt in 0..3 {
-            let result = (|| {
+        resend_smu_power_limits(
+            || {
                 for &(command, watts, operation) in &expected {
                     let milliwatts = u32::try_from(watts)
                         .ok()
@@ -433,34 +436,26 @@ impl Sysfs {
                         .ok_or_else(|| format!("{operation} is outside the SMU range"))?;
                     self.send_smu_command(command, encode_smu_u32(milliwatts), operation)?;
                 }
-                self.verify_strix_halo_tdp(state, capped_fast_ok)
-            })();
-            match result {
-                Ok(()) => {
-                    let fast = self.read_strix_halo_power_limits()?[1].round() as i32;
-                    return Ok((fast < state.fppt).then(|| {
-                        format!(
-                            "firmware capped fast PPT at {fast} W (requested {} W)",
-                            state.fppt
-                        )
-                    }));
-                }
-                Err(error) => {
-                    last_error = error;
-                    // Fast alone dropping again after a resend is a firmware
-                    // cap rather than a BIOS update still in flight.
-                    capped_fast_ok = self.read_strix_halo_power_limits().is_ok_and(|actual| {
-                        verify_smu_power_limits(actual, strix_halo_expected(state), true).is_ok()
-                    });
-                    if attempt < 2 {
-                        // PPD profile changes and asus-armoury writes make the
-                        // BIOS rewrite limits in steps; let it finish first.
-                        thread::sleep(Duration::from_millis(500));
-                    }
-                }
-            }
-        }
-        Err(last_error)
+                Ok(())
+            },
+            |capped_fast_ok| self.verify_strix_halo_tdp(state, capped_fast_ok),
+            // Fast alone dropping again after a resend is a firmware cap
+            // rather than a BIOS update still in flight.
+            || {
+                self.read_strix_halo_power_limits().is_ok_and(|actual| {
+                    verify_smu_power_limits(actual, strix_halo_expected(state), true).is_ok()
+                })
+            },
+            STRIX_HALO_POWER_LIMIT_RESEND_WINDOW,
+            STRIX_HALO_POWER_LIMIT_RESEND_BACKOFF,
+        )?;
+        let fast = self.read_strix_halo_power_limits()?[1].round() as i32;
+        Ok((fast < state.fppt).then(|| {
+            format!(
+                "firmware capped fast PPT at {fast} W (requested {} W)",
+                state.fppt
+            )
+        }))
     }
 
     fn verify_strix_halo_tdp(&self, state: TdpState, capped_fast_ok: bool) -> Result<(), String> {
@@ -495,6 +490,33 @@ impl Sysfs {
                 "APU PPT limit",
             )?,
         ])
+    }
+}
+
+/// Send the limits and verify they hold, resending after every firmware
+/// rewrite until `window` has elapsed. The budget is time rather than an
+/// attempt count because one platform-profile change makes the BIOS rewrite
+/// limits in several separate steps, and each step interrupts an attempt.
+fn resend_smu_power_limits(
+    mut send: impl FnMut() -> Result<(), String>,
+    mut verify: impl FnMut(bool) -> Result<(), String>,
+    mut fast_cap_observed: impl FnMut() -> bool,
+    window: Duration,
+    backoff: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + window;
+    let mut capped_fast_ok = false;
+    loop {
+        let error = match send().and_then(|()| verify(capped_fast_ok)) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        if Instant::now() >= deadline {
+            return Err(error);
+        }
+        capped_fast_ok = fast_cap_observed();
+        // Let the in-flight BIOS step land before resending.
+        thread::sleep(backoff);
     }
 }
 
@@ -946,6 +968,72 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn smu_power_limit_resend_outlasts_a_multi_step_firmware_cascade() {
+        // A platform-profile change makes the BIOS rewrite limits in several
+        // separate steps over ~3 s. Each step interrupts one attempt, so the
+        // retry budget is time, not a fixed attempt count.
+        let mut sends = 0;
+        let mut disturbances = 5;
+        let result = resend_smu_power_limits(
+            || {
+                sends += 1;
+                Ok(())
+            },
+            |_| {
+                if disturbances == 0 {
+                    return Ok(());
+                }
+                disturbances -= 1;
+                Err("firmware rewrote a limit".into())
+            },
+            || false,
+            Duration::from_secs(5),
+            Duration::ZERO,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(sends, 6);
+    }
+
+    #[test]
+    fn smu_power_limit_resend_gives_up_with_the_last_error_after_its_window() {
+        let sends = std::cell::Cell::new(0);
+        let error = resend_smu_power_limits(
+            || {
+                sends.set(sends.get() + 1);
+                Ok(())
+            },
+            |_| Err(format!("firmware reports attempt {}", sends.get())),
+            || false,
+            Duration::from_millis(30),
+            Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert!(sends.get() >= 2, "{}", sends.get());
+        assert_eq!(error, format!("firmware reports attempt {}", sends.get()));
+    }
+
+    #[test]
+    fn smu_power_limit_resend_accepts_a_fast_cap_only_after_one_is_observed() {
+        let mut accepted = Vec::new();
+        let mut capped = [false, true].into_iter();
+        let _ = resend_smu_power_limits(
+            || Ok(()),
+            |capped_fast_ok| {
+                accepted.push(capped_fast_ok);
+                if accepted.len() < 3 {
+                    Err("fast limit dropped".into())
+                } else {
+                    Ok(())
+                }
+            },
+            || capped.next().unwrap_or(true),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        );
+        assert_eq!(accepted, [false, false, true]);
     }
 
     #[test]
