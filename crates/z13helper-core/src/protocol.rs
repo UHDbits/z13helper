@@ -515,6 +515,29 @@ impl ApplyRequest {
         request
     }
 
+    /// The request the daemon is running, rebuilt from its published status.
+    /// PPD is the live profile, so an external PPD change also differs.
+    pub fn from_status(status: &WireStatus) -> Self {
+        Self {
+            ppd_profile: status.ppd_profile.clone(),
+            power_limits: status.overrides.power.then_some(status.tdp).flatten(),
+            fan_mode: status.fan_control_mode,
+            fan_curves: status.overrides.fans.then_some(status.fan_curves).flatten(),
+            undervolt: status
+                .overrides
+                .undervolt
+                .then_some(status.undervolt)
+                .flatten()
+                .map(|value| value.cpu_co),
+            cpu_temp_limit: status
+                .cpu_temp_limit
+                .unwrap_or_else(crate::profile::default_cpu_temp_limit),
+            fan_hysteresis: status.fan_hysteresis,
+            fan_temperature_average_seconds: status.fan_temperature_average_seconds,
+            disable_high_power_fan_protection: status.disable_high_power_fan_protection,
+        }
+    }
+
     /// The `profile` label the daemon reports after applying this request:
     /// the PPD base, or `custom` once any override departs from that base.
     pub fn profile_label(&self) -> &str {
@@ -803,6 +826,77 @@ impl WireResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The status fields `z13helperd` publishes after applying `request`,
+    /// with a measured table where PPT is not overridden.
+    fn published_status(request: &ApplyRequest) -> WireStatus {
+        WireStatus {
+            profile: Some(request.profile_label().into()),
+            overrides: OverrideState {
+                power: request.power_limits.is_some(),
+                fans: request.fan_curves.is_some(),
+                undervolt: request.undervolt.is_some(),
+            },
+            ppd_profile: request.ppd_profile.clone(),
+            tdp: request.power_limits.or(Some(TdpState {
+                pl1_spl: 52,
+                pl2_sppt: 71,
+                fppt: 70,
+                apu_sppt: 71,
+                platform_sppt: 71,
+            })),
+            fan_curves: Some(
+                request
+                    .fan_curves
+                    .unwrap_or_else(|| crate::stock_fan_curves(request.ppd_profile.as_deref())),
+            ),
+            fan_control_mode: request.fan_mode,
+            undervolt: request.undervolt.map(|cpu_co| UndervoltState {
+                cpu_co,
+                active: true,
+            }),
+            cpu_temp_limit: Some(request.cpu_temp_limit),
+            fan_hysteresis: request.fan_hysteresis,
+            fan_temperature_average_seconds: request.fan_temperature_average_seconds,
+            disable_high_power_fan_protection: request.disable_high_power_fan_protection,
+            ..WireStatus::default()
+        }
+    }
+
+    #[test]
+    fn status_request_round_trips_every_applied_request() {
+        let mut customized = Profile::builtin("turbo", "Turbo");
+        customized.apply_power_limits = true;
+        customized.apply_undervolt = true;
+        customized.cpu_co = -20;
+        for (profile, disable_high_power) in [
+            (Profile::builtin("silent", "Silent"), false),
+            (Profile::builtin("balanced", "Balanced"), false),
+            (Profile::builtin("turbo", "Turbo"), true),
+            (customized, false),
+        ] {
+            let request = ApplyRequest::from_profile(&profile, disable_high_power);
+            assert_eq!(
+                ApplyRequest::from_status(&published_status(&request)),
+                request,
+                "{}",
+                profile.id
+            );
+        }
+    }
+
+    #[test]
+    fn status_request_distinguishes_customized_profiles_sharing_a_label() {
+        let mut turbo = Profile::builtin("turbo", "Turbo");
+        turbo.apply_power_limits = true;
+        let mut custom = turbo.clone();
+        custom.pl1_spl += 3;
+        let running = published_status(&ApplyRequest::from_profile(&custom, false));
+        let expected = ApplyRequest::from_profile(&turbo, false);
+
+        assert_eq!(running.profile.as_deref(), Some(expected.profile_label()));
+        assert_ne!(ApplyRequest::from_status(&running), expected);
+    }
 
     #[test]
     fn hysteresis_bounds_match_exposed_levels() {

@@ -368,13 +368,13 @@ impl AppState {
                         return;
                     };
                     ApplyRequest::from_profile(profile, config.disable_high_power_fan_protection)
-                        .profile_label()
-                        .to_owned()
                 };
-                if status.profile.as_deref() != Some(expected.as_str()) {
+                // Compare the whole request: every customized profile shares
+                // the `custom` label.
+                if ApplyRequest::from_status(&status) != expected {
                     tracing::info!(
                         daemon = ?status.profile,
-                        %expected,
+                        expected = expected.profile_label(),
                         "daemon is not running the active profile; reapplying"
                     );
                     state.apply_active();

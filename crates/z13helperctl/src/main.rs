@@ -5,7 +5,6 @@ use std::ops::RangeInclusive;
 use std::sync::mpsc::Receiver;
 
 use z13helper_client::{Client, ClientId, DaemonError};
-use z13helper_core::profile::default_cpu_temp_limit;
 use z13helper_core::{
     ApplyRequest, Command, DaemonEvent, EventTopic, FanControlMode, LightingState, MAX_FRAME_BYTES,
     Profile, RequestId, TdpState,
@@ -140,23 +139,7 @@ fn parse_lighting(args: &[String]) -> Result<(String, LightingState), String> {
 }
 
 fn current_request(client: &Client) -> Result<ApplyRequest, DaemonError> {
-    let state = client.get_state()?;
-    Ok(ApplyRequest {
-        ppd_profile: state.ppd_profile,
-        power_limits: state.overrides.power.then_some(state.tdp).flatten(),
-        fan_mode: state.fan_control_mode,
-        fan_curves: state.overrides.fans.then_some(state.fan_curves).flatten(),
-        undervolt: state
-            .overrides
-            .undervolt
-            .then_some(state.undervolt)
-            .flatten()
-            .map(|value| value.cpu_co),
-        cpu_temp_limit: state.cpu_temp_limit.unwrap_or_else(default_cpu_temp_limit),
-        fan_hysteresis: state.fan_hysteresis,
-        fan_temperature_average_seconds: state.fan_temperature_average_seconds,
-        disable_high_power_fan_protection: state.disable_high_power_fan_protection,
-    })
+    Ok(ApplyRequest::from_status(&client.get_state()?))
 }
 
 fn read_bounded<R: Read>(reader: R) -> Result<String, String> {
