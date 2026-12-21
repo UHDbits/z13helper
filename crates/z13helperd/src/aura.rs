@@ -114,9 +114,8 @@ impl AuraDevices {
             return Ok(());
         };
 
-        // A disconnected hidraw node can be recreated at the same path while
-        // the old descriptor remains cached. Evict it and retry one complete,
-        // already-validated command through a freshly opened descriptor.
+        // Retry one complete, already-validated command through a freshly
+        // opened descriptor.
         self.devices.remove(device);
         let Err(retry_error) = self.write(device, &reports) else {
             return Ok(());

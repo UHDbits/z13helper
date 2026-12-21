@@ -178,7 +178,7 @@ impl PlatformHardware {
             // PPD's stock unit is After=multi-user.target, so blocking on its
             // D-Bus activation during startup deadlocks the apply-settings unit
             // that multi-user.target waits for. Activate it without waiting;
-            // the next observe tick reads it once it is up.
+            // the next observation or apply reads it once it is up.
             let _ = proxy(&connection, "org.freedesktop.DBus.Peer")
                 .and_then(|peer| peer.call_noreply("Ping", &()));
             return Err("power-profiles-daemon is not running yet".into());
@@ -441,8 +441,8 @@ impl Backend {
         self.probe.clone()
     }
 
-    /// Return the latest one-second observation snapshot. Socket reads must not
-    /// trigger D-Bus, sysfs, HID, or SMU work on the request path.
+    /// The state as of the last observation or change; the executor observes
+    /// first when a client asks for a stale one.
     pub fn state(&self) -> DaemonState {
         self.persisted.state.clone()
     }
@@ -847,9 +847,7 @@ impl Backend {
     }
 
     pub fn restore_hotplugged_lighting(&mut self) {
-        self.hardware.aura.refresh();
-        let connected = self.hardware.aura.take_reconnected();
-        for device in connected {
+        for device in self.hardware.aura.take_reconnected() {
             let state = self
                 .persisted
                 .state
@@ -866,6 +864,19 @@ impl Backend {
         }
     }
 
+    /// Whether something changes on its own that must be noticed even while no
+    /// client reads state: one-time charge completion or a direct fan failure.
+    pub fn needs_observation(&self) -> bool {
+        self.persisted.state.battery_one_time_charge || self.direct_desired()
+    }
+
+    fn direct_desired(&self) -> bool {
+        self.persisted
+            .desired
+            .as_ref()
+            .is_some_and(|desired| desired.fan_mode == FanControlMode::Direct)
+    }
+
     /// Refresh expensive platform and UI telemetry. Direct fan sampling is
     /// intentionally kept separate from the owner cadence. The snapshot is a
     /// read-only handoff from the 250 ms owner loop, not a request to drive it.
@@ -878,13 +889,8 @@ impl Backend {
                 self.hardware.sync_direct_snapshot(snapshot.clone());
                 // The owner keeps its last error until direct mode is primed
                 // again, so it is only current while direct mode is desired.
-                let direct_desired = self
-                    .persisted
-                    .desired
-                    .as_ref()
-                    .is_some_and(|desired| desired.fan_mode == FanControlMode::Direct);
                 if let Some(error) = snapshot.last_error
-                    && direct_desired
+                    && self.direct_desired()
                 {
                     self.persisted.state.degraded = true;
                     push_warning(&mut self.persisted.state.warnings, error);
@@ -1652,6 +1658,7 @@ mod tests {
         assert!(backend.observe(), "a new direct failure changes health");
         assert!(backend.persisted.state.degraded);
         assert!(!backend.observe(), "unchanged health is not republished");
+        assert!(backend.needs_observation());
 
         // What a later successful firmware-mode apply leaves behind.
         backend.persisted.desired.as_mut().unwrap().fan_mode = FanControlMode::Firmware;
@@ -1660,6 +1667,7 @@ mod tests {
         backend.observe();
         assert!(!backend.persisted.state.degraded);
         assert!(backend.persisted.state.warnings.is_empty());
+        assert!(!backend.needs_observation());
     }
 
     #[test]
@@ -1680,7 +1688,9 @@ mod tests {
         let mut backend = test_backend(persisted, memory_store());
         backend.hardware.sysfs = Sysfs::new(&root);
 
+        assert!(backend.needs_observation());
         assert!(backend.observe(), "completion changes persisted state");
+        assert!(!backend.needs_observation());
         assert!(!backend.persisted.state.battery_one_time_charge);
         assert_eq!(backend.hardware.sysfs.battery_limit(), Ok(80));
         assert!(!backend.observe(), "nothing new is not republished");

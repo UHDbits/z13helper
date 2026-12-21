@@ -22,6 +22,7 @@ use z13helperd::executor::{
     BackendExecutor, CommandSubmission, ExecutorEvent, OutcomeKey, PeerLiveness,
     REQUEST_QUEUE_DEADLINE,
 };
+use z13helperd::hotplug::HidrawWatch;
 use z13helperd::input::{ControllerCapture, spawn_button_watcher};
 use z13helperd::protocol::{Dispatch, Effect, Reply, failure, parse_line};
 use z13helperd::resume::{SleepEvent, spawn_resume_watcher};
@@ -41,9 +42,9 @@ const MAX_SUBSCRIBERS: usize = 64;
 const BUTTON_EVENT_CAPACITY: usize = 8;
 const CONTROLLER_ACTION_CAPACITY: usize = 32;
 const SLEEP_EVENT_CAPACITY: usize = 4;
-/// Background telemetry cadence; GetState observes on demand while read.
-const OBSERVE_INTERVAL: Duration = Duration::from_secs(10);
-const HOTPLUG_INTERVAL: Duration = Duration::from_secs(2);
+/// Lets a re-attached keyboard finish initializing before it is relit, and
+/// covers all of its hidraw nodes at once.
+const HOTPLUG_SETTLE: Duration = Duration::from_secs(1);
 
 struct Subscriber {
     events: Vec<EventTopic>,
@@ -519,6 +520,10 @@ fn main() -> Result<()> {
     }
     verify_model()?;
     let (listener, socket_owner) = bind_socket(Path::new(SOCKET_PATH), &singleton)?;
+    // Watch before the backend first lights the devices, so none is missed.
+    let hidraw_watch = HidrawWatch::new(Path::new("/dev"))
+        .inspect_err(|error| tracing::warn!(%error, "re-attached keyboards will not be relit"))
+        .ok();
     let executor = Arc::new(BackendExecutor::start().map_err(anyhow::Error::msg)?);
     let subscribers = Arc::new(Mutex::new(Vec::new()));
     let subscriber_count = Arc::new(AtomicUsize::new(0));
@@ -537,8 +542,7 @@ fn main() -> Result<()> {
     let capture = Arc::new(ControllerCapture::start(controller_tx)?);
     let (sleep_tx, sleep_rx) = mpsc::sync_channel(SLEEP_EVENT_CAPACITY);
     spawn_resume_watcher(sleep_tx);
-    let mut next_observe = Instant::now();
-    let mut next_hotplug = Instant::now();
+    let mut relight_at = None::<Instant>;
     let mut awake_wanted = true;
     tracing::info!(
         socket = SOCKET_PATH,
@@ -592,19 +596,13 @@ fn main() -> Result<()> {
             }
         }
         prune_subscribers(&subscribers);
-        // Reschedule even while suspended so a past deadline cannot make
-        // the poll below spin with a zero timeout.
-        if Instant::now() >= next_observe {
-            if lifecycle_is_active(&lifecycle) {
-                let _ = executor.try_observe();
-            }
-            next_observe = Instant::now() + OBSERVE_INTERVAL;
+        let now = Instant::now();
+        if hidraw_watch.as_ref().is_some_and(HidrawWatch::node_created) {
+            relight_at = Some(now + HOTPLUG_SETTLE);
         }
-        if Instant::now() >= next_hotplug {
-            if lifecycle_is_active(&lifecycle) {
-                let _ = executor.try_hotplug();
-            }
-            next_hotplug = Instant::now() + HOTPLUG_INTERVAL;
+        if relight_at.is_some_and(|due| due <= now) {
+            // Refused around suspend; keep trying until the backend takes it.
+            relight_at = executor.try_hotplug().err().map(|_| now + HOTPLUG_SETTLE);
         }
         while let Ok(event) = event_rx.try_recv() {
             broadcast(&subscribers, event, None, None);
@@ -667,8 +665,9 @@ fn main() -> Result<()> {
                 start_barrier(barrier);
             }
         }
-        let mut fds = [wake::readable(&listener), wake::readable(&wake_reader)];
-        wake::poll(&mut fds, Some(next_observe.min(next_hotplug)));
+        let mut fds = vec![wake::readable(&listener), wake::readable(&wake_reader)];
+        fds.extend(hidraw_watch.as_ref().map(wake::readable));
+        wake::poll(&mut fds, relight_at);
         wake::drain(&wake_reader);
     }
 

@@ -5,6 +5,7 @@ pub mod direct_runtime;
 pub mod ec;
 pub mod executor;
 pub mod hidraw;
+pub mod hotplug;
 pub mod input;
 pub mod protocol;
 pub mod resume;

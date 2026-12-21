@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,7 +21,10 @@ pub const REQUEST_QUEUE_DEADLINE: Duration = Duration::from_secs(10);
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LIFECYCLE_EVENTS: usize = 8;
+/// GetState observes on demand, at most this often.
 const TELEMETRY_MAX_AGE: Duration = Duration::from_millis(900);
+/// Cadence of unprompted observation, while the backend has something to watch.
+const OBSERVE_INTERVAL: Duration = Duration::from_secs(10);
 pub const MAX_RETAINED_OUTCOMES: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -98,7 +101,7 @@ impl Admission {
         }
     }
 
-    /// Client commands and maintenance share the non-reserved queue slots.
+    /// Client commands and hotplug share the non-reserved queue slots.
     fn admit(&mut self) -> Result<(), AdmissionError> {
         if self.mode != AdmissionMode::Active {
             return Err(self.rejection());
@@ -209,7 +212,6 @@ enum Operation {
         deadline: Instant,
         reply: SyncSender<WireResponse>,
     },
-    Observe,
     Hotplug,
     Lifecycle(LifecycleOperation),
 }
@@ -460,10 +462,6 @@ impl BackendExecutor {
             .set_terminal(key, RequestOutcome::Completed, response);
     }
 
-    pub fn try_observe(&self) -> Result<(), AdmissionError> {
-        self.submit(Operation::Observe)
-    }
-
     pub fn try_hotplug(&self) -> Result<(), AdmissionError> {
         self.submit(Operation::Hotplug)
     }
@@ -539,8 +537,23 @@ fn run_owner(
     events: Arc<Mutex<EventQueue>>,
     outcomes: Arc<OutcomeStore>,
 ) {
-    let mut observed_at = None;
-    while let Ok(operation) = receiver.recv() {
+    let mut observed_at = None::<Instant>;
+    let mut suspended = false;
+    loop {
+        let received = if !suspended && backend.needs_observation() {
+            let due = observed_at.map_or_else(Instant::now, |at| at + OBSERVE_INTERVAL);
+            receiver.recv_timeout(due.saturating_duration_since(Instant::now()))
+        } else {
+            receiver.recv().map_err(RecvTimeoutError::from)
+        };
+        let operation = match received {
+            Ok(operation) => operation,
+            Err(RecvTimeoutError::Timeout) => {
+                observe(backend, &events, &mut observed_at);
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         admission.lock().unwrap().release_queue_slot();
         match operation {
             Operation::Command {
@@ -578,10 +591,8 @@ fn run_owner(
                 // The owner never waits for a client to acknowledge progress;
                 // the bounded reply channel can hold started and completed.
                 let _ = reply.send(WireResponse::progress(request_id, RequestOutcome::Started));
-                // The pump observes slowly while nobody reads state; a reader
-                // gets telemetry no older than one GUI poll interval.
                 if matches!(*command, Command::GetState)
-                    && observed_at.is_none_or(|at: Instant| at.elapsed() >= TELEMETRY_MAX_AGE)
+                    && observed_at.is_none_or(|at| at.elapsed() >= TELEMETRY_MAX_AGE)
                 {
                     observe(backend, &events, &mut observed_at);
                 }
@@ -591,10 +602,10 @@ fn run_owner(
                 // above and remain independent of this socket write.
                 let _ = reply.send(response);
             }
-            Operation::Observe => observe(backend, &events, &mut observed_at),
             Operation::Hotplug => backend.restore_hotplugged_lighting(),
             Operation::Lifecycle(LifecycleOperation::Suspend) => {
                 backend.shutdown();
+                suspended = true;
                 admission
                     .lock()
                     .unwrap()
@@ -606,6 +617,7 @@ fn run_owner(
             }
             Operation::Lifecycle(LifecycleOperation::Resume) => {
                 let changed = backend.restore_volatile();
+                suspended = false;
                 admission
                     .lock()
                     .unwrap()
