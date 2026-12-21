@@ -1,16 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixDatagram;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 use z13helper_core::{ControllerAction, DaemonEventKind};
 
+use crate::steam::SteamBlocker;
+use crate::wake;
+
+const SYS_INPUT: &str = "/sys/class/input";
+const DEV_INPUT: &str = "/dev/input";
 const KEY_PROG3: u16 = 202;
 const EV_SYN: u16 = 0;
 const SYN_REPORT: u16 = 0;
@@ -34,14 +37,18 @@ const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
 // EVIOCGABS(axis) is _IOR('E', 0x40 + axis, struct input_absinfo). The
 // struct is six i32 values on every Linux ABI supported by this daemon.
 const EVIOCGABS_BASE: libc::c_ulong = 0x8018_4540;
+/// Capture ends unless the GUI renews it, so a crashed GUI cannot leave
+/// controllers exclusively grabbed from games.
+const CAPTURE_LEASE: Duration = Duration::from_secs(3);
+/// While capturing: how often to look for new controllers and Steam children.
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+const BUTTON_RETRY: Duration = Duration::from_secs(2);
 const REPEAT_INITIAL: Duration = Duration::from_millis(400);
 const REPEAT_INTERVAL: Duration = Duration::from_millis(120);
 /// ~40% of signed 16-bit stick range; engage a digital direction.
 const STICK_ENGAGE: i32 = 13107;
 /// ~25% of signed 16-bit stick range; release with hysteresis below engage.
 const STICK_RELEASE: i32 = 8192;
-const CAPTURE_COMMAND: u8 = 0x01;
 /// Size of `struct input_event`: a timeval, then u16 type, u16 code, i32 value.
 const EVENT_BYTES: usize = std::mem::size_of::<libc::timeval>() + 8;
 
@@ -50,40 +57,43 @@ const GAMEPAD_BUTTONS: &[usize] = &[
 ];
 
 fn find_button_device() -> Option<PathBuf> {
-    for entry in fs::read_dir("/sys/class/input").ok()?.flatten() {
+    for entry in fs::read_dir(SYS_INPUT).ok()?.flatten() {
         if !entry.file_name().to_string_lossy().starts_with("event") {
             continue;
         }
         if read_trimmed(entry.path().join("device/name")) == "Asus WMI hotkeys" {
-            return Some(PathBuf::from("/dev/input").join(entry.file_name()));
+            return Some(Path::new(DEV_INPUT).join(entry.file_name()));
         }
     }
     None
 }
 
-pub fn spawn_button_watcher(
-    sender: SyncSender<DaemonEventKind>,
-    terminate: Arc<AtomicBool>,
-) -> std::thread::JoinHandle<()> {
+/// Report hardware-button presses. The thread sleeps in the kernel until the
+/// device has events and is left to process exit.
+pub fn spawn_button_watcher(sender: SyncSender<DaemonEventKind>) {
     std::thread::spawn(move || {
-        while !terminate.load(Ordering::Relaxed) {
-            let Some(path) = find_button_device() else {
-                std::thread::sleep(Duration::from_secs(2));
-                continue;
-            };
-            let Ok(mut device) = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-                .open(&path)
-            else {
-                std::thread::sleep(Duration::from_secs(2));
-                continue;
-            };
-            if let Err(error) = read_events(&mut device, &sender, &terminate) {
+        loop {
+            if let Some(path) = find_button_device()
+                && let Ok(device) = File::open(&path)
+                && let Err(error) = watch_button(device, &sender)
+            {
                 tracing::warn!(%error, path = %path.display(), "button watcher reconnecting");
             }
+            std::thread::sleep(BUTTON_RETRY);
         }
-    })
+    });
+}
+
+/// Returns only when the device fails, such as after it was removed.
+fn watch_button(mut device: impl Read, sender: &SyncSender<DaemonEventKind>) -> io::Result<()> {
+    let mut event = [0_u8; EVENT_BYTES];
+    loop {
+        device.read_exact(&mut event)?;
+        if decode_event(&event) == (EV_KEY, KEY_PROG3, 1) {
+            let _ = sender.try_send(DaemonEventKind::GuiToggle);
+            wake::notify();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -194,287 +204,175 @@ struct ControllerDevice {
     calibration: StickCalibration,
 }
 
-/// Grab state reported by the input thread after handling capture request
-/// `sequence`; `requested` is that request's enabled flag.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CaptureStatus {
-    pub sequence: u64,
-    pub requested: bool,
-    pub grabbed: usize,
-    pub total: usize,
+/// Controllers held exclusively for the overlay. Fields drop in order: closing
+/// the devices ends their grabs, then Steam may read hidraw again.
+struct CaptureSession {
+    devices: Vec<ControllerDevice>,
+    steam: SteamBlocker,
+    lease_end: Instant,
+    next_scan: Instant,
 }
 
-impl CaptureStatus {
-    /// Capture requested and every controller (at least one) is grabbed.
-    pub fn captured(&self) -> bool {
-        self.requested && self.total > 0 && self.grabbed == self.total
-    }
-
-    /// Release requested and no controller remains grabbed.
-    pub fn released(&self) -> bool {
-        !self.requested && self.grabbed == 0
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CaptureCommand {
-    sequence: u64,
-    enabled: bool,
-}
-
-trait GrabDevice {
-    fn is_grabbed(&self) -> bool;
-    fn try_set_grabbed(&mut self, grabbed: bool) -> bool;
-}
-
-impl GrabDevice for ControllerDevice {
-    fn is_grabbed(&self) -> bool {
-        self.grabbed
-    }
-
-    fn try_set_grabbed(&mut self, grabbed: bool) -> bool {
-        set_grabbed(self, grabbed)
-    }
-}
-
-fn reconcile_grabs<D: GrabDevice>(
-    devices: &mut [D],
-    sequence: u64,
-    requested: bool,
-) -> CaptureStatus {
-    for device in devices.iter_mut() {
-        if device.is_grabbed() != requested {
-            device.try_set_grabbed(requested);
+impl CaptureSession {
+    fn new(now: Instant) -> Self {
+        Self {
+            devices: Vec::new(),
+            steam: SteamBlocker::default(),
+            lease_end: now,
+            next_scan: now,
         }
     }
-    grab_status(devices, sequence, requested)
-}
 
-fn grab_status<D: GrabDevice>(devices: &[D], sequence: u64, requested: bool) -> CaptureStatus {
-    CaptureStatus {
-        sequence,
-        requested,
-        grabbed: devices.iter().filter(|device| device.is_grabbed()).count(),
-        total: devices.len(),
-    }
-}
-
-pub struct ControllerCaptureHandle {
-    /// Commands go over a datagram socket so they wake the input thread's poll.
-    control: UnixDatagram,
-    pub status: Receiver<CaptureStatus>,
-    thread: std::thread::JoinHandle<()>,
-    next_sequence: AtomicU64,
-}
-
-impl ControllerCaptureHandle {
-    pub fn request_capture(&self, enabled: bool) -> io::Result<u64> {
-        let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed) + 1;
-        let mut packet = [0_u8; 10];
-        packet[0] = CAPTURE_COMMAND;
-        packet[1..9].copy_from_slice(&sequence.to_le_bytes());
-        packet[9] = u8::from(enabled);
-        self.control.send(&packet)?;
-        Ok(sequence)
+    /// Grab controllers that appeared since the last scan, then keep Steam
+    /// blocked only while every controller is held.
+    fn refresh(&mut self, input: &InputPaths) {
+        scan_controllers(&mut self.devices, input);
+        for device in self.devices.iter_mut().filter(|device| !device.grabbed) {
+            grab(device);
+        }
+        if fully_grabbed(&self.devices) {
+            self.steam.block();
+        } else {
+            self.steam.unblock();
+        }
+        self.next_scan = Instant::now() + SCAN_INTERVAL;
     }
 
-    pub fn stop(self) {
-        drop(self.control);
-        let _ = self.thread.join();
-    }
-}
-
-/// Scan and read controllers in the privileged daemon. The GTK process never
-/// opens `/dev/input`; it receives only normalized actions over the socket.
-/// `capture` is a short-lived lease maintained by the GUI, so a crashed GUI
-/// cannot leave controllers exclusively grabbed from games.
-pub fn spawn_controller_watcher(
-    sender: SyncSender<ControllerAction>,
-    terminate: Arc<AtomicBool>,
-) -> io::Result<ControllerCaptureHandle> {
-    let (control, receiver) = UnixDatagram::pair()?;
-    control.set_nonblocking(true)?;
-    receiver.set_nonblocking(true)?;
-    let (status_tx, status) = mpsc::channel();
-    let thread =
-        std::thread::spawn(move || controller_loop(sender, receiver, status_tx, terminate));
-    Ok(ControllerCaptureHandle {
-        control,
-        status,
-        thread,
-        next_sequence: AtomicU64::new(0),
-    })
-}
-
-fn controller_loop(
-    sender: SyncSender<ControllerAction>,
-    control: UnixDatagram,
-    status: Sender<CaptureStatus>,
-    terminate: Arc<AtomicBool>,
-) {
-    let mut devices = Vec::<ControllerDevice>::new();
-    // Scan immediately; `checked_sub` avoids a panic when CLOCK_MONOTONIC is
-    // still below SCAN_INTERVAL just after boot.
-    let mut last_scan = Instant::now()
-        .checked_sub(SCAN_INTERVAL)
-        .unwrap_or_else(Instant::now);
-    let mut capturing = false;
-    let mut capture_sequence = 0;
-    let mut reported = None::<CaptureStatus>;
-
-    while !terminate.load(Ordering::Relaxed) {
-        if last_scan.elapsed() >= SCAN_INTERVAL {
-            scan_controllers(&mut devices);
-            if capturing {
-                for device in &mut devices {
-                    if !device.grabbed {
-                        drain_device(device);
-                    }
-                }
-            }
-            let current = reconcile_grabs(&mut devices, capture_sequence, capturing);
-            report_status(&status, &mut reported, current);
-            last_scan = Instant::now();
-        }
-
-        let mut poll_fds = Vec::with_capacity(devices.len() + 1);
-        poll_fds.push(libc::pollfd {
-            fd: control.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        poll_fds.extend(devices.iter().map(|device| libc::pollfd {
-            fd: device.file.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        }));
-        let timeout = next_poll_timeout(last_scan, capturing, &devices);
-        // SAFETY: `poll_fds` owns a stable contiguous allocation for the call,
-        // and every fd remains open until poll returns.
-        let result = unsafe {
-            libc::poll(
-                poll_fds.as_mut_ptr(),
-                poll_fds.len() as libc::nfds_t,
-                timeout,
-            )
-        };
-        if result < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                tracing::warn!(%error, "controller poll failed");
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            continue;
-        }
-
-        if poll_fds[0].revents & libc::POLLIN != 0
-            && let Some(command) = receive_capture_command(&control)
-        {
-            capture_sequence = command.sequence;
-            capturing = command.enabled;
-            for device in &mut devices {
-                if capturing && !device.grabbed {
-                    drain_device(device);
-                    device.dropping = false;
-                }
-                device.held.clear();
-                device.stick = StickState::default();
-            }
-            // Each command has a fresh sequence, so this status is always sent.
-            let current = reconcile_grabs(&mut devices, capture_sequence, capturing);
-            report_status(&status, &mut reported, current);
-        }
-
-        let ready: HashSet<_> = poll_fds
-            .iter()
-            .skip(1)
-            .filter(|poll| poll.revents != 0)
-            .map(|poll| poll.fd)
-            .collect();
-        devices.retain_mut(|device| {
-            if !ready.contains(&device.file.as_raw_fd()) {
+    /// Handle the devices whose entry in `polled` is ready.
+    fn read(&mut self, polled: &[libc::pollfd], sender: &SyncSender<ControllerAction>) {
+        let before = self.devices.len();
+        let mut polled = polled.iter();
+        self.devices.retain_mut(|device| {
+            if polled.next().is_none_or(|entry| entry.revents == 0) {
                 return true;
             }
-            match read_device(device, capturing, &sender) {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::info!(
-                        path = %device.path.display(),
-                        %error,
-                        "controller disconnected"
-                    );
-                    false
-                }
-            }
+            read_device(device, sender)
+                .inspect_err(|error| {
+                    tracing::info!(path = %device.path.display(), %error, "controller disconnected");
+                })
+                .is_ok()
         });
-        let current = grab_status(&devices, capture_sequence, capturing);
-        report_status(&status, &mut reported, current);
-        if capturing {
-            emit_repeats(&mut devices, &sender);
+        if self.devices.len() != before {
+            // Rescan now, so Steam is not left blocked without a controller.
+            self.next_scan = Instant::now();
         }
     }
 
-    let _ = reconcile_grabs(&mut devices, capture_sequence, false);
+    fn deadline(&self) -> Instant {
+        self.devices
+            .iter()
+            .flat_map(|device| device.held.values().copied())
+            .fold(self.lease_end.min(self.next_scan), Instant::min)
+    }
 }
 
-/// Send `current` unless it repeats the last delivered status.
-fn report_status(
-    sender: &Sender<CaptureStatus>,
-    reported: &mut Option<CaptureStatus>,
-    current: CaptureStatus,
+fn fully_grabbed(devices: &[ControllerDevice]) -> bool {
+    !devices.is_empty() && devices.iter().all(|device| device.grabbed)
+}
+
+struct InputPaths {
+    sys: PathBuf,
+    dev: PathBuf,
+}
+
+/// Controls the capture thread, which sleeps while nothing is captured. The
+/// GTK process never opens `/dev/input`; it receives only normalized actions
+/// over the socket.
+pub struct ControllerCapture(UnixStream);
+
+impl ControllerCapture {
+    pub fn start(sender: SyncSender<ControllerAction>) -> io::Result<Self> {
+        let input = InputPaths {
+            sys: SYS_INPUT.into(),
+            dev: DEV_INPUT.into(),
+        };
+        Self::start_at(sender, input, CAPTURE_LEASE)
+    }
+
+    fn start_at(
+        sender: SyncSender<ControllerAction>,
+        input: InputPaths,
+        lease: Duration,
+    ) -> io::Result<Self> {
+        let (control, requests) = UnixStream::pair()?;
+        control.set_nonblocking(true)?;
+        requests.set_nonblocking(true)?;
+        std::thread::Builder::new()
+            .name("z13helper-capture".into())
+            .spawn(move || capture_loop(&requests, &sender, &input, lease))?;
+        Ok(Self(control))
+    }
+
+    /// Start or renew the capture lease, or end it.
+    pub fn request(&self, enabled: bool) {
+        if let Err(error) = (&self.0).write_all(&[u8::from(enabled)]) {
+            tracing::warn!(%error, enabled, "could not request controller capture");
+        }
+    }
+}
+
+/// Runs until the `ControllerCapture` is dropped. Leaving `session` in any way
+/// releases the controllers and Steam.
+fn capture_loop(
+    requests: &UnixStream,
+    sender: &SyncSender<ControllerAction>,
+    input: &InputPaths,
+    lease: Duration,
 ) {
-    if *reported != Some(current) && sender.send(current).is_ok() {
-        *reported = Some(current);
-        crate::wake::notify();
-    }
-}
-
-fn receive_capture_command(control: &UnixDatagram) -> Option<CaptureCommand> {
-    let mut latest = None;
-    let mut packet = [0_u8; 32];
+    let mut session = None::<CaptureSession>;
     loop {
-        match control.recv(&mut packet) {
-            Ok(0) => break,
-            Ok(count) => {
-                if let Some(command) = decode_capture_command(&packet[..count]) {
-                    latest = Some(command);
-                }
+        let now = Instant::now();
+        session = session.filter(|session| session.lease_end > now);
+        if let Some(session) = session.as_mut().filter(|session| session.next_scan <= now) {
+            session.refresh(input);
+        }
+
+        let mut fds = vec![wake::readable(requests)];
+        if let Some(session) = &session {
+            fds.extend(
+                session
+                    .devices
+                    .iter()
+                    .map(|device| wake::readable(&device.file)),
+            );
+        }
+        wake::poll(&mut fds, session.as_ref().map(CaptureSession::deadline));
+
+        match latest_request(requests) {
+            Ok(Some(true)) => {
+                let now = Instant::now();
+                session
+                    .get_or_insert_with(|| CaptureSession::new(now))
+                    .lease_end = now + lease;
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(error) => {
-                tracing::warn!(%error, "controller control channel failed");
-                break;
-            }
+            Ok(Some(false)) => session = None,
+            Ok(None) => {}
+            Err(_) => return,
+        }
+        if let Some(session) = &mut session {
+            session.read(&fds[1..], sender);
+            emit_repeats(&mut session.devices, sender);
         }
     }
-    latest
 }
 
-fn decode_capture_command(packet: &[u8]) -> Option<CaptureCommand> {
-    if packet.len() != 10 || packet[0] != CAPTURE_COMMAND || packet[9] > 1 {
-        return None;
+/// The newest pending request; an error means the requester is gone.
+fn latest_request(mut requests: &UnixStream) -> io::Result<Option<bool>> {
+    let mut latest = None;
+    let mut buffer = [0_u8; 64];
+    loop {
+        match requests.read(&mut buffer) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => latest = Some(buffer[count - 1] != 0),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(latest),
+            Err(error) => return Err(error),
+        }
     }
-    Some(CaptureCommand {
-        sequence: u64::from_le_bytes(packet[1..9].try_into().ok()?),
-        enabled: packet[9] != 0,
-    })
 }
 
-fn next_poll_timeout(last_scan: Instant, capturing: bool, devices: &[ControllerDevice]) -> i32 {
-    let now = Instant::now();
-    let next_scan = last_scan + SCAN_INTERVAL;
-    let mut deadline = next_scan;
-    if capturing && let Some(repeat) = devices.iter().flat_map(|device| device.held.values()).min()
-    {
-        deadline = deadline.min(*repeat);
-    }
-    let remaining = deadline.saturating_duration_since(now);
-    remaining.as_millis().max(1).min(i32::MAX as u128) as i32
-}
-
-fn scan_controllers(devices: &mut Vec<ControllerDevice>) {
+fn scan_controllers(devices: &mut Vec<ControllerDevice>, input: &InputPaths) {
     let known: HashSet<PathBuf> = devices.iter().map(|device| device.path.clone()).collect();
-    let Ok(entries) = fs::read_dir("/sys/class/input") else {
+    let Ok(entries) = fs::read_dir(&input.sys) else {
         return;
     };
     for entry in entries.flatten() {
@@ -482,7 +380,7 @@ fn scan_controllers(devices: &mut Vec<ControllerDevice>) {
         if !event_name.to_string_lossy().starts_with("event") {
             continue;
         }
-        let path = PathBuf::from("/dev/input").join(&event_name);
+        let path = input.dev.join(&event_name);
         if known.contains(&path) {
             continue;
         }
@@ -492,18 +390,17 @@ fn scan_controllers(devices: &mut Vec<ControllerDevice>) {
         }
         let Ok(file) = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NONBLOCK)
             .open(&path)
         else {
             continue;
         };
-        let name = read_trimmed(entry.path().join("device/name"));
         let calibration = if class == DeviceClass::Controller {
             query_stick_calibration(file.as_raw_fd())
         } else {
             StickCalibration::default()
         };
-        let device = ControllerDevice {
+        devices.push(ControllerDevice {
             path,
             file,
             class,
@@ -512,18 +409,11 @@ fn scan_controllers(devices: &mut Vec<ControllerDevice>) {
             stick: StickState::default(),
             dropping: false,
             calibration,
-        };
-        tracing::info!(
-            path = %device.path.display(),
-            name,
-            class = ?class,
-            "controller input device found"
-        );
-        devices.push(device);
+        });
     }
 }
 
-fn classify_device(event_sysfs: &std::path::Path) -> DeviceClass {
+fn classify_device(event_sysfs: &Path) -> DeviceClass {
     let device = event_sysfs.join("device");
     let properties = CapabilityBits::parse(&read_trimmed(device.join("properties")));
     let keys = CapabilityBits::parse(&read_trimmed(device.join("capabilities/key")));
@@ -620,50 +510,25 @@ fn query_stick_calibration(fd: libc::c_int) -> StickCalibration {
     query_stick_calibration_with(|axis| read_abs_info(fd, axis))
 }
 
-fn set_grabbed(device: &mut ControllerDevice, grabbed: bool) -> bool {
-    if device.grabbed == grabbed {
-        return true;
-    }
+/// Take exclusive input. Closing the device gives it back.
+fn grab(device: &mut ControllerDevice) {
     // SAFETY: EVIOCGRAB accepts an integer value and the fd remains owned by
     // `device.file` for the duration of this call.
-    let result = unsafe { libc::ioctl(device.file.as_raw_fd(), EVIOCGRAB, i32::from(grabbed)) };
-    if result == 0 {
-        device.grabbed = grabbed;
-        tracing::info!(
-            path = %device.path.display(),
-            grabbed,
-            "controller exclusive capture changed"
-        );
-        true
+    device.grabbed = unsafe { libc::ioctl(device.file.as_raw_fd(), EVIOCGRAB, 1) } == 0;
+    let path = device.path.display();
+    if device.grabbed {
+        tracing::info!(%path, class = ?device.class, "controller captured");
     } else {
-        tracing::warn!(
-            path = %device.path.display(),
-            grabbed,
-            error = %io::Error::last_os_error(),
-            "controller exclusive capture failed"
-        );
-        false
-    }
-}
-
-fn drain_device(device: &mut ControllerDevice) {
-    let mut bytes = [0_u8; 24 * 32];
-    loop {
-        match device.file.read(&mut bytes) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-            Err(_) => break,
-        }
+        let error = io::Error::last_os_error();
+        tracing::warn!(%path, %error, "controller exclusive capture failed");
     }
 }
 
 fn read_device(
     device: &mut ControllerDevice,
-    capture: bool,
     sender: &SyncSender<ControllerAction>,
 ) -> io::Result<()> {
-    let mut bytes = [0_u8; 24 * 32];
+    let mut bytes = [0_u8; EVENT_BYTES * 32];
     loop {
         let count = match device.file.read(&mut bytes) {
             Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
@@ -671,7 +536,7 @@ fn read_device(
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             Err(error) => return Err(error),
         };
-        if !capture || !device.grabbed || device.class != DeviceClass::Controller {
+        if !device.grabbed || device.class != DeviceClass::Controller {
             continue;
         }
         for event in bytes[..count].chunks_exact(EVENT_BYTES) {
@@ -841,7 +706,7 @@ fn emit_press(
     sender: &SyncSender<ControllerAction>,
 ) {
     let _ = sender.try_send(action);
-    crate::wake::notify();
+    wake::notify();
     if matches!(
         action,
         ControllerAction::Up
@@ -856,58 +721,14 @@ fn emit_press(
 fn emit_repeats(devices: &mut [ControllerDevice], sender: &SyncSender<ControllerAction>) {
     let now = Instant::now();
     for device in devices {
-        if !device.grabbed || device.class != DeviceClass::Controller {
-            continue;
-        }
         for (action, deadline) in &mut device.held {
             if now >= *deadline {
                 let _ = sender.try_send(*action);
-                crate::wake::notify();
+                wake::notify();
                 *deadline = now + REPEAT_INTERVAL;
             }
         }
     }
-}
-
-fn read_events(
-    device: &mut File,
-    sender: &SyncSender<DaemonEventKind>,
-    terminate: &AtomicBool,
-) -> Result<(), String> {
-    let mut event = [0_u8; EVENT_BYTES];
-    while !terminate.load(Ordering::Relaxed) {
-        let mut poll = libc::pollfd {
-            fd: device.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `poll` receives a pointer to the live local descriptor.
-        let ready = unsafe { libc::poll(&mut poll, 1, 500) };
-        if ready < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error.to_string());
-        }
-        if ready == 0 {
-            continue;
-        }
-        if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err("button input device disconnected".into());
-        }
-        match device.read_exact(&mut event) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => return Err(error.to_string()),
-        }
-        let (event_type, code, value) = decode_event(&event);
-        if event_type == EV_KEY && code == KEY_PROG3 && value == 1 {
-            let _ = sender.try_send(DaemonEventKind::GuiToggle);
-            crate::wake::notify();
-        }
-    }
-    Ok(())
 }
 
 /// Split one `EVENT_BYTES` input_event into (type, code, value).
@@ -975,101 +796,149 @@ mod tests {
     }
 
     #[test]
-    fn capture_channel_coalesces_to_the_latest_state() {
-        let (sender, receiver) = UnixDatagram::pair().unwrap();
+    fn capture_requests_coalesce_to_the_latest_and_report_a_closed_peer() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
         receiver.set_nonblocking(true).unwrap();
-        sender
-            .send(&[CAPTURE_COMMAND, 7, 0, 0, 0, 0, 0, 0, 0, 1])
-            .unwrap();
-        sender
-            .send(&[CAPTURE_COMMAND, 8, 0, 0, 0, 0, 0, 0, 0, 0])
-            .unwrap();
-        assert_eq!(
-            receive_capture_command(&receiver),
-            Some(CaptureCommand {
-                sequence: 8,
-                enabled: false
-            })
-        );
-        assert_eq!(receive_capture_command(&receiver), None);
+        assert_eq!(latest_request(&receiver).unwrap(), None);
+        (&sender).write_all(&[1, 0]).unwrap();
+        assert_eq!(latest_request(&receiver).unwrap(), Some(false));
+        assert_eq!(latest_request(&receiver).unwrap(), None);
+        drop(sender);
+        assert!(latest_request(&receiver).is_err());
     }
 
-    #[derive(Default)]
-    struct FakeGrabDevice {
-        grabbed: bool,
-        fail_grab: bool,
-        fail_ungrab: bool,
-        calls: Vec<bool>,
-    }
-
-    impl GrabDevice for FakeGrabDevice {
-        fn is_grabbed(&self) -> bool {
-            self.grabbed
-        }
-
-        fn try_set_grabbed(&mut self, grabbed: bool) -> bool {
-            self.calls.push(grabbed);
-            if (grabbed && self.fail_grab) || (!grabbed && self.fail_ungrab) {
-                return false;
-            }
-            self.grabbed = grabbed;
-            true
+    fn controller(grabbed: bool) -> ControllerDevice {
+        let range = AxisRange::new(-10, 10);
+        ControllerDevice {
+            path: PathBuf::from("/dev/null"),
+            file: File::open("/dev/null").unwrap(),
+            class: DeviceClass::Controller,
+            grabbed,
+            held: HashMap::new(),
+            stick: StickState::default(),
+            dropping: false,
+            calibration: StickCalibration { x: range, y: range },
         }
     }
 
     #[test]
-    fn failed_ungrab_keeps_partial_cleanup_state_for_retry() {
-        let mut devices = vec![FakeGrabDevice {
-            grabbed: true,
-            fail_ungrab: true,
-            ..FakeGrabDevice::default()
-        }];
-        let status = reconcile_grabs(&mut devices, 12, false);
-        assert_eq!(
-            status,
-            CaptureStatus {
-                sequence: 12,
-                requested: false,
-                grabbed: 1,
-                total: 1,
-            }
-        );
-        assert!(!status.captured() && !status.released());
-        devices[0].fail_ungrab = false;
-        let status = reconcile_grabs(&mut devices, 12, false);
-        assert_eq!(
-            status,
-            CaptureStatus {
-                sequence: 12,
-                requested: false,
-                grabbed: 0,
-                total: 1,
-            }
-        );
-        assert!(status.released());
+    fn steam_is_blocked_only_while_every_controller_is_held() {
+        assert!(!fully_grabbed(&[]));
+        assert!(fully_grabbed(&[controller(true)]));
+        assert!(!fully_grabbed(&[controller(true), controller(false)]));
     }
 
     #[test]
-    fn failed_grab_of_hotplugged_device_is_explicitly_partial_and_never_captured() {
-        let mut devices = vec![FakeGrabDevice::default()];
-        let first = reconcile_grabs(&mut devices, 13, true);
-        assert_eq!((first.grabbed, first.total), (1, 1));
-        assert!(first.captured());
-        devices.push(FakeGrabDevice {
-            fail_grab: true,
-            ..FakeGrabDevice::default()
-        });
-        let partial = reconcile_grabs(&mut devices, 13, true);
-        assert_eq!(
-            partial,
-            CaptureStatus {
-                sequence: 13,
-                requested: true,
-                grabbed: 1,
-                total: 2,
+    fn session_wakes_for_a_held_direction_before_its_next_scan() {
+        let now = Instant::now();
+        let mut session = CaptureSession::new(now);
+        session.lease_end = now + CAPTURE_LEASE;
+        session.next_scan = now + SCAN_INTERVAL;
+        assert_eq!(session.deadline(), now + SCAN_INTERVAL);
+        session.devices.push(controller(true));
+        session.devices[0]
+            .held
+            .insert(ControllerAction::Up, now + REPEAT_INITIAL);
+        assert_eq!(session.deadline(), now + REPEAT_INITIAL);
+    }
+
+    /// Fake input tree with one gamepad whose event node is a FIFO: opening it
+    /// for writing succeeds only while the capture thread holds it open.
+    struct FakeGamepad(PathBuf);
+
+    impl FakeGamepad {
+        fn new(name: &str) -> Self {
+            use std::os::unix::ffi::OsStrExt;
+            let root = std::env::temp_dir().join(format!("z13-{name}-{}", std::process::id()));
+            let device = root.join("sys/event7/device");
+            fs::create_dir_all(device.join("capabilities")).unwrap();
+            fs::create_dir_all(root.join("dev")).unwrap();
+            // BTN_SOUTH is bit 304, so bit 48 of the fifth 64-bit word.
+            fs::write(device.join("capabilities/key"), "1000000000000 0 0 0 0").unwrap();
+            let node = root.join("dev/event7");
+            let node = std::ffi::CString::new(node.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `node` is a valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(node.as_ptr(), 0o600) }, 0);
+            Self(root)
+        }
+
+        fn paths(&self) -> InputPaths {
+            InputPaths {
+                sys: self.0.join("sys"),
+                dev: self.0.join("dev"),
             }
-        );
-        assert!(!partial.captured() && !partial.released());
+        }
+
+        fn becomes_open(&self, expected: bool, within: Duration) -> bool {
+            let deadline = Instant::now() + within;
+            loop {
+                let open = OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(self.0.join("dev/event7"))
+                    .is_ok();
+                if open == expected || Instant::now() >= deadline {
+                    return open == expected;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for FakeGamepad {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn controllers_are_open_only_during_a_live_lease() {
+        const SOON: Duration = Duration::from_secs(5);
+        let gamepad = FakeGamepad::new("lease");
+        let (sender, _actions) = std::sync::mpsc::sync_channel(1);
+        let lease = Duration::from_millis(300);
+        let capture = ControllerCapture::start_at(sender, gamepad.paths(), lease).unwrap();
+        // Idle: nothing is opened, so games' input never wakes the daemon.
+        assert!(!gamepad.becomes_open(true, Duration::from_millis(50)));
+
+        capture.request(true);
+        assert!(gamepad.becomes_open(true, SOON));
+        capture.request(false);
+        assert!(gamepad.becomes_open(false, SOON));
+
+        // Renewals outlast one lease; without them it expires on its own.
+        for _ in 0..5 {
+            capture.request(true);
+            std::thread::sleep(lease / 3);
+        }
+        assert!(gamepad.becomes_open(true, Duration::ZERO));
+        assert!(gamepad.becomes_open(false, SOON));
+
+        capture.request(true);
+        assert!(gamepad.becomes_open(true, SOON));
+        drop(capture);
+        assert!(gamepad.becomes_open(false, SOON));
+    }
+
+    #[test]
+    fn only_a_button_press_toggles_the_gui() {
+        let event = |event_type: u16, code: u16, value: i32| {
+            let mut bytes = vec![0_u8; std::mem::size_of::<libc::timeval>()];
+            bytes.extend(event_type.to_ne_bytes());
+            bytes.extend(code.to_ne_bytes());
+            bytes.extend(value.to_ne_bytes());
+            bytes
+        };
+        let (sender, receiver) = std::sync::mpsc::sync_channel(8);
+        let events = [
+            event(EV_KEY, KEY_PROG3 + 1, 1),
+            event(EV_KEY, KEY_PROG3, 1),
+            event(EV_KEY, KEY_PROG3, 0),
+            event(EV_SYN, SYN_REPORT, 0),
+        ]
+        .concat();
+        assert!(watch_button(events.as_slice(), &sender).is_err());
+        assert_eq!(receiver.try_iter().count(), 1);
     }
 
     fn fake_abs_info(minimum: i32, maximum: i32) -> InputAbsInfo {
@@ -1153,17 +1022,7 @@ mod tests {
     #[test]
     fn dropped_events_release_held_directions_and_stick_state() {
         let (sender, _receiver) = std::sync::mpsc::sync_channel(8);
-        let range = AxisRange::new(-10, 10);
-        let mut device = ControllerDevice {
-            path: PathBuf::from("/dev/null"),
-            file: File::open("/dev/null").unwrap(),
-            class: DeviceClass::Controller,
-            grabbed: true,
-            held: HashMap::new(),
-            stick: StickState::default(),
-            dropping: false,
-            calibration: StickCalibration { x: range, y: range },
-        };
+        let mut device = controller(true);
         handle_controller_event(&mut device, EV_ABS, ABS_HAT0Y, -1, &sender);
         handle_controller_event(&mut device, EV_ABS, ABS_X, -10, &sender);
         assert_eq!(device.held.len(), 2);

@@ -22,13 +22,10 @@ use z13helperd::executor::{
     BackendExecutor, CommandSubmission, ExecutorEvent, OutcomeKey, PeerLiveness,
     REQUEST_QUEUE_DEADLINE,
 };
-use z13helperd::input::{
-    CaptureStatus, ControllerCaptureHandle, spawn_button_watcher, spawn_controller_watcher,
-};
+use z13helperd::input::{ControllerCapture, spawn_button_watcher};
 use z13helperd::protocol::{Dispatch, Effect, Reply, failure, parse_line};
 use z13helperd::resume::{SleepEvent, spawn_resume_watcher};
 use z13helperd::service::{Controller, MODEL};
-use z13helperd::steam::SteamBlocker;
 use z13helperd::wake;
 
 mod logging;
@@ -44,11 +41,6 @@ const MAX_SUBSCRIBERS: usize = 64;
 const BUTTON_EVENT_CAPACITY: usize = 8;
 const CONTROLLER_ACTION_CAPACITY: usize = 32;
 const SLEEP_EVENT_CAPACITY: usize = 4;
-const CONTROLLER_CAPTURE_LEASE: Duration = Duration::from_secs(3);
-const CAPTURE_ACK_TIMEOUT: Duration = Duration::from_secs(2);
-const CAPTURE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
-/// Pump cadence while controller capture needs its timers driven.
-const CAPTURE_PUMP_INTERVAL: Duration = Duration::from_millis(25);
 /// Background telemetry cadence; GetState observes on demand while read.
 const OBSERVE_INTERVAL: Duration = Duration::from_secs(10);
 const HOTPLUG_INTERVAL: Duration = Duration::from_secs(2);
@@ -64,233 +56,6 @@ enum Lifecycle {
     Active,
     Suspended,
     ShuttingDown,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CapturePhase {
-    Released,
-    Enabling { sequence: u64, deadline: Instant },
-    Captured { sequence: u64 },
-    Partial { sequence: u64 },
-    ReleasePending { sequence: u64 },
-    Releasing { sequence: u64, deadline: Instant },
-}
-
-impl CapturePhase {
-    fn sequence(self) -> Option<u64> {
-        match self {
-            Self::Released => None,
-            Self::Enabling { sequence, .. }
-            | Self::Captured { sequence }
-            | Self::Partial { sequence }
-            | Self::ReleasePending { sequence }
-            | Self::Releasing { sequence, .. } => Some(sequence),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BpfAction {
-    None,
-    Block,
-    Unblock,
-}
-
-struct CaptureCoordinator {
-    desired: bool,
-    phase: CapturePhase,
-    bpf_blocked: bool,
-    retry_at: Option<Instant>,
-}
-
-impl CaptureCoordinator {
-    fn new() -> Self {
-        Self {
-            desired: false,
-            phase: CapturePhase::Released,
-            bpf_blocked: false,
-            retry_at: None,
-        }
-    }
-
-    /// Nothing is captured, pending, or awaiting a retry, so the pump may
-    /// sleep until its next background deadline.
-    fn is_idle(&self) -> bool {
-        !self.desired && self.phase == CapturePhase::Released && !self.bpf_blocked
-    }
-
-    fn set_desired(&mut self, desired: bool, now: Instant) -> BpfAction {
-        if self.desired == desired {
-            return BpfAction::None;
-        }
-        self.desired = desired;
-        self.retry_at = desired.then_some(now);
-        if desired {
-            BpfAction::None
-        } else {
-            self.release_bpf()
-        }
-    }
-
-    fn release_bpf(&mut self) -> BpfAction {
-        if std::mem::take(&mut self.bpf_blocked) {
-            BpfAction::Unblock
-        } else {
-            BpfAction::None
-        }
-    }
-
-    /// BPF work due on the periodic Steam retry: refresh the blocked PID set
-    /// while capture holds the block, or retry PIDs a partial unblock left.
-    fn bpf_retry(&self, pids_blocked: bool) -> BpfAction {
-        if self.desired && self.bpf_blocked {
-            BpfAction::Block
-        } else if !self.bpf_blocked && pids_blocked {
-            BpfAction::Unblock
-        } else {
-            BpfAction::None
-        }
-    }
-
-    fn request_needed(&self, now: Instant) -> Option<bool> {
-        if self.retry_at.is_some_and(|retry_at| retry_at > now) {
-            return None;
-        }
-        match (self.desired, self.phase) {
-            (true, CapturePhase::Released) => Some(true),
-            (false, CapturePhase::Enabling { .. })
-            | (false, CapturePhase::Captured { .. })
-            | (false, CapturePhase::Partial { .. })
-            | (false, CapturePhase::ReleasePending { .. }) => Some(false),
-            _ => None,
-        }
-    }
-
-    fn request_sent(&mut self, enabled: bool, sequence: u64, now: Instant) {
-        self.retry_at = None;
-        self.phase = if enabled {
-            CapturePhase::Enabling {
-                sequence,
-                deadline: now + CAPTURE_ACK_TIMEOUT,
-            }
-        } else {
-            CapturePhase::Releasing {
-                sequence,
-                deadline: now + CAPTURE_ACK_TIMEOUT,
-            }
-        };
-    }
-
-    fn request_failed(&mut self, enabled: bool, now: Instant) {
-        self.retry_at = Some(now + CAPTURE_RETRY_INTERVAL);
-        if !enabled && let Some(sequence) = self.phase.sequence() {
-            self.phase = CapturePhase::ReleasePending { sequence };
-        }
-    }
-
-    fn expire(&mut self, now: Instant) -> Option<bool> {
-        match self.phase {
-            CapturePhase::Enabling { deadline, .. } if deadline <= now => {
-                tracing::warn!("controller capture acknowledgement timed out; releasing");
-                Some(false)
-            }
-            CapturePhase::Releasing { sequence, deadline } if deadline <= now => {
-                tracing::warn!(
-                    "controller release acknowledgement timed out; retaining unblocked state"
-                );
-                self.phase = CapturePhase::ReleasePending { sequence };
-                self.retry_at = Some(now);
-                Some(false)
-            }
-            _ => None,
-        }
-    }
-
-    fn status(&mut self, status: CaptureStatus, now: Instant) -> BpfAction {
-        let sequence = status.sequence;
-        if self.phase.sequence() != Some(sequence) {
-            return BpfAction::None;
-        }
-
-        if self.desired && status.captured() {
-            self.phase = CapturePhase::Captured { sequence };
-            if !self.bpf_blocked {
-                self.bpf_blocked = true;
-                BpfAction::Block
-            } else {
-                BpfAction::None
-            }
-        } else if status.released() {
-            self.phase = CapturePhase::Released;
-            self.retry_at = self.desired.then_some(now);
-            self.release_bpf()
-        } else {
-            self.phase = CapturePhase::Partial { sequence };
-            self.retry_at = (!self.desired).then_some(now + CAPTURE_RETRY_INTERVAL);
-            self.release_bpf()
-        }
-    }
-}
-
-fn issue_capture_request(
-    capture: &mut CaptureCoordinator,
-    handle: &ControllerCaptureHandle,
-    enabled: bool,
-    now: Instant,
-) {
-    match handle.request_capture(enabled) {
-        Ok(sequence) => capture.request_sent(enabled, sequence, now),
-        Err(error) => {
-            capture.request_failed(enabled, now);
-            tracing::warn!(%error, enabled, "could not queue controller capture request");
-        }
-    }
-}
-
-fn apply_bpf_action(action: BpfAction, steam_blocker: &mut SteamBlocker) {
-    match action {
-        BpfAction::None => {}
-        BpfAction::Block => steam_blocker.block(),
-        BpfAction::Unblock => steam_blocker.unblock(),
-    }
-}
-
-fn drive_capture(
-    capture: &mut CaptureCoordinator,
-    handle: &ControllerCaptureHandle,
-    steam_blocker: &mut SteamBlocker,
-    desired: bool,
-    now: Instant,
-    next_steam_retry: &mut Instant,
-) {
-    // Queue release before applying the corresponding BPF cleanup. The
-    // request is nonblocking; input ownership is reconciled by its own thread.
-    let desired_action = capture.set_desired(desired, now);
-    if let Some(enabled) = capture.expire(now) {
-        issue_capture_request(capture, handle, enabled, now);
-    }
-    if let Some(enabled) = capture.request_needed(now) {
-        issue_capture_request(capture, handle, enabled, now);
-        if !enabled {
-            apply_bpf_action(BpfAction::Unblock, steam_blocker);
-        }
-    }
-    apply_bpf_action(desired_action, steam_blocker);
-
-    while let Ok(status) = handle.status.try_recv() {
-        apply_bpf_action(capture.status(status, now), steam_blocker);
-        if capture.bpf_blocked {
-            *next_steam_retry = now + Duration::from_secs(2);
-        }
-    }
-
-    if now >= *next_steam_retry {
-        let action = capture.bpf_retry(steam_blocker.has_blocked_pids());
-        if action != BpfAction::None {
-            apply_bpf_action(action, steam_blocker);
-            *next_steam_retry = now + Duration::from_secs(2);
-        }
-    }
 }
 
 struct SingletonLock {
@@ -431,7 +196,7 @@ fn handle_client(
     executor: Arc<BackendExecutor>,
     subscribers: Arc<Mutex<Vec<Subscriber>>>,
     subscriber_count: Arc<AtomicUsize>,
-    controller_capture_deadline: Arc<Mutex<Option<Instant>>>,
+    capture: Arc<ControllerCapture>,
     lifecycle: Arc<Mutex<Lifecycle>>,
 ) -> Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -476,7 +241,7 @@ fn handle_client(
                     write_response(&mut stream, &existing)?;
                     return Ok(());
                 }
-                commit_effects(&effects, &subscribers, &controller_capture_deadline);
+                commit_effects(&effects, &subscribers, &capture);
                 executor.complete_immediate(key, response.clone());
             }
             write_response(&mut stream, &response)?;
@@ -598,18 +363,14 @@ fn handle_client(
 fn commit_effects(
     effects: &[Effect],
     subscribers: &Arc<Mutex<Vec<Subscriber>>>,
-    controller_capture_deadline: &Arc<Mutex<Option<Instant>>>,
+    capture: &ControllerCapture,
 ) {
     for effect in effects {
         match *effect {
             Effect::StateChanged => {
                 broadcast(subscribers, DaemonEventKind::StateChanged, None, None);
             }
-            Effect::ControllerCapture(enabled) => {
-                *controller_capture_deadline.lock().unwrap() =
-                    enabled.then(|| Instant::now() + CONTROLLER_CAPTURE_LEASE);
-                wake::notify();
-            }
+            Effect::ControllerCapture(enabled) => capture.request(enabled),
         }
     }
 }
@@ -637,23 +398,6 @@ fn subscriber_alive(stream: &UnixStream) -> bool {
         result if result > 0 => true,
         _ => std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock,
     }
-}
-
-/// Sleep until a client connects, a producer or signal wakes the pump, or
-/// `timeout` passes. Every source is re-checked afterwards, so spurious and
-/// interrupted wakes are harmless.
-fn wait_for_work(listener: &UnixListener, wake_reader: &UnixStream, timeout: Duration) {
-    let mut fds = [listener.as_raw_fd(), wake_reader.as_raw_fd()].map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
-    // Round up so a deadline is never polled repeatedly with a zero timeout.
-    let millis = timeout.as_micros().div_ceil(1_000).min(i32::MAX as u128) as i32;
-    // SAFETY: `fds` is a valid array of initialized pollfd entries whose
-    // descriptors stay open for the duration of the call.
-    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
-    wake::drain(wake_reader);
 }
 
 fn prune_subscribers(subscribers: &Arc<Mutex<Vec<Subscriber>>>) {
@@ -781,7 +525,6 @@ fn main() -> Result<()> {
     let active_clients = Arc::new(AtomicUsize::new(0));
     let terminate = Arc::new(AtomicBool::new(false));
     let lifecycle = Arc::new(Mutex::new(Lifecycle::Active));
-    let controller_capture_deadline = Arc::new(Mutex::new(None::<Instant>));
     let (wake_reader, signal_waker) = wake::install()?;
     for signal in [SIGINT, SIGTERM, SIGHUP] {
         signal_hook::flag::register(signal, Arc::clone(&terminate))?;
@@ -789,24 +532,13 @@ fn main() -> Result<()> {
     }
 
     let (event_tx, event_rx) = mpsc::sync_channel(BUTTON_EVENT_CAPACITY);
-    let button_watcher = spawn_button_watcher(event_tx, Arc::clone(&terminate));
+    spawn_button_watcher(event_tx);
     let (controller_tx, controller_rx) = mpsc::sync_channel(CONTROLLER_ACTION_CAPACITY);
-    let controller_capture = match spawn_controller_watcher(controller_tx, Arc::clone(&terminate)) {
-        Ok(handle) => handle,
-        Err(error) => {
-            terminate.store(true, Ordering::Relaxed);
-            let _ = button_watcher.join();
-            executor.shutdown();
-            return Err(error.into());
-        }
-    };
+    let capture = Arc::new(ControllerCapture::start(controller_tx)?);
     let (sleep_tx, sleep_rx) = mpsc::sync_channel(SLEEP_EVENT_CAPACITY);
-    spawn_resume_watcher(sleep_tx, Arc::clone(&terminate));
+    spawn_resume_watcher(sleep_tx);
     let mut next_observe = Instant::now();
     let mut next_hotplug = Instant::now();
-    let mut next_steam_retry = Instant::now();
-    let mut capture = CaptureCoordinator::new();
-    let mut steam_blocker = SteamBlocker::default();
     let mut awake_wanted = true;
     tracing::info!(
         socket = SOCKET_PATH,
@@ -831,7 +563,7 @@ fn main() -> Result<()> {
                     let executor = Arc::clone(&executor);
                     let subscribers = Arc::clone(&subscribers);
                     let subscriber_count = Arc::clone(&subscriber_count);
-                    let controller_capture_deadline = Arc::clone(&controller_capture_deadline);
+                    let capture = Arc::clone(&capture);
                     let lifecycle = Arc::clone(&lifecycle);
                     let spawn = thread::Builder::new()
                         .name("z13helper-client".into())
@@ -842,7 +574,7 @@ fn main() -> Result<()> {
                                 executor,
                                 subscribers,
                                 subscriber_count,
-                                controller_capture_deadline,
+                                capture,
                                 lifecycle,
                             ) {
                                 tracing::warn!(%error, "client request failed");
@@ -908,15 +640,7 @@ fn main() -> Result<()> {
                 continue;
             };
             if barrier == Barrier::Suspend {
-                *controller_capture_deadline.lock().unwrap() = None;
-                drive_capture(
-                    &mut capture,
-                    &controller_capture,
-                    &mut steam_blocker,
-                    false,
-                    Instant::now(),
-                    &mut next_steam_retry,
-                );
+                capture.request(false);
             }
             start_barrier(barrier);
         }
@@ -943,44 +667,14 @@ fn main() -> Result<()> {
                 start_barrier(barrier);
             }
         }
-        let capture_requested = lifecycle_is_active(&lifecycle)
-            && controller_capture_deadline
-                .lock()
-                .unwrap()
-                .is_some_and(|deadline| deadline > Instant::now());
-        drive_capture(
-            &mut capture,
-            &controller_capture,
-            &mut steam_blocker,
-            capture_requested,
-            Instant::now(),
-            &mut next_steam_retry,
-        );
-        let timeout = if capture_requested || !capture.is_idle() {
-            CAPTURE_PUMP_INTERVAL
-        } else {
-            next_observe
-                .min(next_hotplug)
-                .saturating_duration_since(Instant::now())
-        };
-        wait_for_work(&listener, &wake_reader, timeout);
+        let mut fds = [wake::readable(&listener), wake::readable(&wake_reader)];
+        wake::poll(&mut fds, Some(next_observe.min(next_hotplug)));
+        wake::drain(&wake_reader);
     }
 
     *lifecycle.lock().unwrap() = Lifecycle::ShuttingDown;
-    drive_capture(
-        &mut capture,
-        &controller_capture,
-        &mut steam_blocker,
-        false,
-        Instant::now(),
-        &mut next_steam_retry,
-    );
-    controller_capture.stop();
-    // The input thread also attempts an idempotent ungrab on exit. Clearing
-    // BPF again is safe and covers a failed/missing asynchronous status.
-    steam_blocker.unblock();
+    capture.request(false);
     executor.shutdown();
-    let _ = button_watcher.join();
     drop(listener);
     drop(socket_owner);
     Ok(())
@@ -989,10 +683,9 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Barrier, BpfAction, CaptureCoordinator, CapturePhase, CaptureStatus, DeadlineReader,
-        Lifecycle, MAX_ACTIVE_CLIENTS, MAX_FRAME_BYTES, MAX_SUBSCRIBERS, SingletonLock,
-        bind_socket, encode_frame, lifecycle_is_active, next_barrier, read_request_frame,
-        reconcile_failed_suspend, reserve_slot, subscriber_alive, wait_for_work,
+        Barrier, DeadlineReader, Lifecycle, MAX_ACTIVE_CLIENTS, MAX_FRAME_BYTES, MAX_SUBSCRIBERS,
+        SingletonLock, bind_socket, encode_frame, lifecycle_is_active, next_barrier,
+        read_request_frame, reconcile_failed_suspend, reserve_slot, subscriber_alive,
     };
     use std::fs;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -1031,32 +724,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
-    }
-
-    #[test]
-    fn idle_pump_sleeps_until_timeout_wake_or_connection() {
-        use std::io::Write;
-
-        let dir = TestDir::new();
-        let listener = UnixListener::bind(dir.path("sock")).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let (reader, writer) = UnixStream::pair().unwrap();
-        reader.set_nonblocking(true).unwrap();
-
-        let started = Instant::now();
-        wait_for_work(&listener, &reader, Duration::from_millis(60));
-        assert!(started.elapsed() >= Duration::from_millis(55));
-
-        (&writer).write_all(&[1, 1]).unwrap();
-        let started = Instant::now();
-        wait_for_work(&listener, &reader, Duration::from_secs(5));
-        assert!(started.elapsed() < Duration::from_secs(1));
-
-        // The wake was drained, so only a connection ends the next wait early.
-        let _client = UnixStream::connect(dir.path("sock")).unwrap();
-        let started = Instant::now();
-        wait_for_work(&listener, &reader, Duration::from_secs(5));
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -1166,124 +833,6 @@ mod tests {
         assert_eq!(next_barrier(&lifecycle, true, None), Some(Barrier::Resume));
         assert_eq!(next_barrier(&lifecycle, true, Some(true)), None);
         assert_eq!(*lifecycle.lock().unwrap(), Lifecycle::Active);
-    }
-
-    #[test]
-    fn zero_device_capture_is_partial_and_never_authorizes_bpf() {
-        let now = Instant::now();
-        let mut capture = CaptureCoordinator::new();
-        assert_eq!(capture.set_desired(true, now), BpfAction::None);
-        capture.request_sent(true, 1, now);
-        assert_eq!(
-            capture.status(
-                CaptureStatus {
-                    sequence: 1,
-                    requested: true,
-                    grabbed: 0,
-                    total: 0,
-                },
-                now,
-            ),
-            BpfAction::None
-        );
-        assert_eq!(capture.phase, CapturePhase::Partial { sequence: 1 });
-        assert!(!capture.bpf_blocked);
-    }
-
-    #[test]
-    fn release_timeout_and_send_failure_keep_retrying_until_explicit_release() {
-        let now = Instant::now();
-        let mut capture = CaptureCoordinator::new();
-        capture.set_desired(true, now);
-        capture.request_sent(true, 1, now);
-        assert_eq!(
-            capture.status(
-                CaptureStatus {
-                    sequence: 1,
-                    requested: true,
-                    grabbed: 1,
-                    total: 1,
-                },
-                now,
-            ),
-            BpfAction::Block
-        );
-        assert_eq!(capture.set_desired(false, now), BpfAction::Unblock);
-        capture.request_sent(false, 2, now);
-
-        let timed_out = now + super::CAPTURE_ACK_TIMEOUT;
-        assert_eq!(capture.expire(timed_out), Some(false));
-        assert_eq!(capture.phase, CapturePhase::ReleasePending { sequence: 2 });
-        capture.request_failed(false, timed_out);
-        assert_eq!(capture.request_needed(timed_out), None);
-        assert_eq!(
-            capture.request_needed(timed_out + super::CAPTURE_RETRY_INTERVAL),
-            Some(false)
-        );
-        assert_eq!(capture.phase, CapturePhase::ReleasePending { sequence: 2 });
-
-        assert_eq!(
-            capture.status(
-                CaptureStatus {
-                    sequence: 2,
-                    requested: false,
-                    grabbed: 1,
-                    total: 1,
-                },
-                timed_out + Duration::from_millis(1),
-            ),
-            BpfAction::None
-        );
-        // A partial release status schedules the next ungrab attempt: not due
-        // yet, due exactly one retry interval later.
-        assert_eq!(
-            capture.request_needed(timed_out + Duration::from_millis(1)),
-            None
-        );
-        assert_eq!(
-            capture.request_needed(
-                timed_out + Duration::from_millis(1) + super::CAPTURE_RETRY_INTERVAL
-            ),
-            Some(false)
-        );
-        assert_eq!(
-            capture.request_needed(timed_out + Duration::from_secs(1),),
-            Some(false)
-        );
-
-        assert_eq!(
-            capture.status(
-                CaptureStatus {
-                    sequence: 2,
-                    requested: false,
-                    grabbed: 0,
-                    total: 1,
-                },
-                timed_out + Duration::from_secs(1),
-            ),
-            BpfAction::None
-        );
-        assert_eq!(capture.phase, CapturePhase::Released);
-        assert!(!capture.bpf_blocked);
-    }
-
-    #[test]
-    fn periodic_bpf_retry_refreshes_block_or_clears_leftover_pids() {
-        let now = Instant::now();
-        let mut capture = CaptureCoordinator::new();
-        assert_eq!(capture.bpf_retry(false), BpfAction::None);
-        // A partial unblock left PIDs in the map after release.
-        assert_eq!(capture.bpf_retry(true), BpfAction::Unblock);
-        capture.set_desired(true, now);
-        capture.request_sent(true, 1, now);
-        let status = CaptureStatus {
-            sequence: 1,
-            requested: true,
-            grabbed: 1,
-            total: 1,
-        };
-        assert_eq!(capture.status(status, now), BpfAction::Block);
-        assert_eq!(capture.bpf_retry(true), BpfAction::Block);
     }
 
     #[test]

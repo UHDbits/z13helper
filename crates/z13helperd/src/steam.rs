@@ -3,13 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 
-use crate::hidraw::HidrawBlocker;
+use crate::hidraw::{HidrawBlocker, MAX_BLOCKED_PIDS};
 
+/// Dropping it ends any suppression.
 #[derive(Default)]
 pub struct SteamBlocker {
-    /// Set on first use. A setup failure is kept, so it is warned about once
-    /// and the BPF object is not reloaded on every retry.
-    hidraw: Option<Result<HidrawBlocker, String>>,
+    /// Attached only while Steam is blocked, so an idle system runs no hook.
+    hidraw: Option<HidrawBlocker>,
+    /// Setup failed: warn once per capture instead of on every refresh.
+    unavailable: bool,
 }
 
 impl SteamBlocker {
@@ -17,48 +19,32 @@ impl SteamBlocker {
     /// owns controller input. The daemon derives PIDs itself; no socket client
     /// can nominate arbitrary processes for BPF blocking.
     pub fn block(&mut self) {
-        let hidraw = self.hidraw.get_or_insert_with(|| {
-            HidrawBlocker::new().inspect_err(|error| {
-                tracing::warn!(%error, "Steam hidraw suppression is unavailable");
-            })
-        });
-        let Ok(hidraw) = hidraw else {
+        if self.hidraw.is_none() && !self.unavailable {
+            match HidrawBlocker::new() {
+                Ok(hidraw) => self.hidraw = Some(hidraw),
+                Err(error) => {
+                    self.unavailable = true;
+                    tracing::warn!(%error, "Steam hidraw suppression is unavailable");
+                }
+            }
+        }
+        let Some(hidraw) = &mut self.hidraw else {
             return;
         };
         let pids = steam_family();
-        if pids.is_empty() {
-            tracing::debug!("Steam process not found for hidraw suppression");
-        }
-        if pids.len() > 64 {
+        if pids.len() > MAX_BLOCKED_PIDS {
             tracing::warn!(
                 count = pids.len(),
-                "Steam process tree exceeds BPF blocker capacity; only the 64 PIDs nearest the root are blocked"
+                "Steam process tree exceeds BPF blocker capacity; only the {MAX_BLOCKED_PIDS} PIDs nearest the root are blocked"
             );
         }
-        match hidraw.set_blocked_pids(pids.iter().copied()) {
-            Ok(()) => tracing::debug!(count = pids.len().min(64), "blocked Steam hidraw reads"),
-            Err(error) => tracing::warn!(%error, "could not block Steam hidraw reads"),
+        if let Err(error) = hidraw.set_blocked_pids(pids) {
+            tracing::warn!(%error, "could not block Steam hidraw reads");
         }
-    }
-
-    /// Whether PIDs remain in the BPF map, including ones a failed unblock left.
-    pub fn has_blocked_pids(&self) -> bool {
-        matches!(&self.hidraw, Some(Ok(hidraw)) if hidraw.has_blocked_pids())
     }
 
     pub fn unblock(&mut self) {
-        let Some(Ok(hidraw)) = self.hidraw.as_mut() else {
-            return;
-        };
-        if let Err(error) = hidraw.set_blocked_pids([]) {
-            tracing::warn!(%error, "could not unblock Steam hidraw reads");
-        }
-    }
-}
-
-impl Drop for SteamBlocker {
-    fn drop(&mut self) {
-        self.unblock();
+        self.hidraw = None;
     }
 }
 
@@ -173,6 +159,11 @@ mod tests {
         }))
         .collect();
         let family = steam_family_from_processes(&processes);
-        assert!(family.into_iter().take(64).any(|pid| pid == 50_000));
+        assert!(
+            family
+                .into_iter()
+                .take(MAX_BLOCKED_PIDS)
+                .any(|pid| pid == 50_000)
+        );
     }
 }

@@ -60,6 +60,8 @@ unsafe extern "C" {
     fn libbpf_get_error(pointer: *const c_void) -> c_long;
 }
 
+/// The loaded and attached program. Dropping it detaches the program and frees
+/// its PID map, so nothing stays blocked.
 pub struct HidrawBlocker {
     object: *mut BpfObject,
     link: *mut BpfLink,
@@ -132,10 +134,6 @@ impl HidrawBlocker {
         })
     }
 
-    pub fn has_blocked_pids(&self) -> bool {
-        !self.blocked.is_empty()
-    }
-
     pub fn set_blocked_pids(&mut self, pids: impl IntoIterator<Item = u32>) -> Result<(), String> {
         let fd = self.blocked_pids_fd;
         let enabled = 1_u8;
@@ -182,12 +180,11 @@ fn map_result(result: c_int) -> io::Result<()> {
 }
 
 /// Matches `MAX_BLOCKED_PIDS` in the BPF program.
-const MAX_BLOCKED_PIDS: usize = 64;
+pub const MAX_BLOCKED_PIDS: usize = 64;
 
 /// Moves the PID map from `blocked` to the first `MAX_BLOCKED_PIDS` non-zero `pids` in caller
 /// order. Additions go first and a failed one undoes the partial step. Removals
-/// are best-effort so a release clears every PID it can; `blocked` keeps the
-/// ones still in the map for the next call.
+/// are best-effort; `blocked` keeps the ones still in the map for the next call.
 fn sync_blocked_pids(
     blocked: &mut BTreeSet<u32>,
     pids: impl IntoIterator<Item = u32>,
@@ -268,7 +265,7 @@ mod tests {
     use std::io;
 
     #[test]
-    fn release_clears_every_pid_it_can_and_tracks_only_the_rest() {
+    fn removal_clears_every_pid_it_can_and_tracks_only_the_rest() {
         let map = RefCell::new(BTreeSet::from([1, 2, 3]));
         let mut blocked = map.borrow().clone();
         let result = sync_blocked_pids(
