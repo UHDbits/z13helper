@@ -1,6 +1,4 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -13,12 +11,6 @@ use crate::service::{Controller, DIRECT_TICK_INTERVAL, MODEL};
 const COMMAND_CAPACITY: usize = 8;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Copy, Debug)]
-struct DirectPolicy {
-    hysteresis: FanHysteresis,
-    temperature_average_seconds: u8,
-}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DirectSnapshot {
@@ -33,20 +25,18 @@ pub struct DirectSnapshot {
 type Reply<T> = SyncSender<Result<T, String>>;
 
 enum Command {
-    SetPolicy(DirectPolicy, Reply<()>),
-    InstallPrime([Curve; 2], Reply<DirectSnapshot>),
+    InstallPrime([Curve; 2], FanHysteresis, u8, Reply<DirectSnapshot>),
     Hold(Reply<DirectSnapshot>),
     Resume(Reply<DirectSnapshot>),
     Release(Reply<DirectSnapshot>),
     Snapshot(Reply<DirectSnapshot>),
 }
 
+/// Handle to the thread that owns the EC. Dropping it releases direct control.
 pub struct DirectRuntime {
-    commands: SyncSender<Command>,
-    shutdown_requested: Arc<AtomicBool>,
-    shutdown_result: Receiver<Result<(), String>>,
+    /// `None` only while dropping: disconnecting is the owner's stop signal.
+    commands: Option<SyncSender<Command>>,
     owner: Option<JoinHandle<()>>,
-    shutdown: bool,
 }
 
 impl DirectRuntime {
@@ -61,20 +51,15 @@ impl DirectRuntime {
         )
     }
 
-    pub fn set_policy(
+    pub fn install_and_prime(
         &mut self,
+        curves: [Curve; 2],
         hysteresis: FanHysteresis,
         temperature_average_seconds: u8,
-    ) -> Result<(), String> {
-        let policy = DirectPolicy {
-            hysteresis,
-            temperature_average_seconds,
-        };
-        self.call(|reply| Command::SetPolicy(policy, reply))
-    }
-
-    pub fn install_and_prime(&mut self, curves: [Curve; 2]) -> Result<DirectSnapshot, String> {
-        self.call(|reply| Command::InstallPrime(curves, reply))
+    ) -> Result<DirectSnapshot, String> {
+        self.call(|reply| {
+            Command::InstallPrime(curves, hysteresis, temperature_average_seconds, reply)
+        })
     }
 
     /// Fence direct ticks while firmware owns the fan endpoints. This does
@@ -102,54 +87,16 @@ impl DirectRuntime {
         self.call(Command::Snapshot)
     }
 
-    /// Stop the owner thread after releasing direct EC control. The command is
-    /// idempotent because suspend uses release while final process teardown
-    /// uses shutdown.
-    pub fn shutdown(&mut self) -> Result<(), String> {
-        self.shutdown_requested.store(true, Ordering::Release);
-        self.shutdown_with_timeout(COMMAND_TIMEOUT)
-    }
-
-    fn shutdown_with_timeout(&mut self, timeout: Duration) -> Result<(), String> {
-        if self.shutdown {
-            return Ok(());
-        }
-        let result = match self.shutdown_result.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Keep the JoinHandle. The owner still owns the EC and will
-                // process the out-of-band shutdown request after its bounded
-                // current mailbox/sensor operation completes.
-                return Err("direct runtime shutdown timed out; owner retained for release".into());
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                self.join_owner()?;
-                return Err("direct runtime owner stopped before releasing EC control".into());
-            }
-        };
-        self.join_owner()?;
-        self.shutdown = true;
-        result
-    }
-
-    fn join_owner(&mut self) -> Result<(), String> {
-        let Some(owner) = self.owner.take() else {
-            return Ok(());
-        };
-        owner
-            .join()
-            .map_err(|_| "direct runtime owner thread panicked".to_owned())
-    }
-
     fn call<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, String> {
-        if self.shutdown || self.shutdown_requested.load(Ordering::Acquire) {
-            return Err("direct runtime is shutting down".into());
-        }
         let (reply, receiver) = mpsc::sync_channel(1);
         let mut command = command(reply);
+        let commands = self
+            .commands
+            .as_ref()
+            .ok_or("direct runtime is shutting down")?;
         let deadline = Instant::now() + COMMAND_TIMEOUT;
         loop {
-            match self.commands.try_send(command) {
+            match commands.try_send(command) {
                 Ok(()) => break,
                 Err(TrySendError::Full(returned)) => {
                     command = returned;
@@ -172,23 +119,23 @@ impl DirectRuntime {
 
 impl Drop for DirectRuntime {
     fn drop(&mut self) {
-        let _ = self.shutdown();
-        // A timeout only bounds the caller-facing shutdown operation. Do not
-        // detach a live owner during final teardown: the owner must finish
-        // the release it owns before its JoinHandle is dropped.
-        let _ = self.join_owner();
+        drop(self.commands.take());
+        // Never detach a live owner: it must finish the release it owns.
+        if let Some(owner) = self.owner.take()
+            && owner.join().is_err()
+        {
+            tracing::error!("direct runtime owner thread panicked");
+        }
     }
 }
 
 struct Owner<P, R> {
     controller: Controller<P>,
     temperature: R,
-    policy: DirectPolicy,
     /// Also the owner's state: `snapshot.held` fences direct ticks.
     snapshot: DirectSnapshot,
     release_pending: bool,
     released: bool,
-    next_tick: Instant,
 }
 
 impl<P, R> Owner<P, R>
@@ -200,27 +147,25 @@ where
         Self {
             controller,
             temperature,
-            policy: DirectPolicy {
-                hysteresis: FanHysteresis::default(),
-                temperature_average_seconds:
-                    z13helper_core::profile::default_fan_temperature_average_seconds(),
-            },
             snapshot: DirectSnapshot::default(),
             release_pending: false,
             released: false,
-            next_tick: Instant::now() + DIRECT_TICK_INTERVAL,
         }
     }
 
-    fn install_and_prime(&mut self, curves: [Curve; 2]) -> Result<DirectSnapshot, String> {
+    fn install_and_prime(
+        &mut self,
+        curves: [Curve; 2],
+        hysteresis: FanHysteresis,
+        temperature_average_seconds: u8,
+    ) -> Result<DirectSnapshot, String> {
         // A failed enable may still have reached the EC, so its release must
         // not be skipped as already done.
         self.released = false;
-        if let Err(error) = self.controller.enable(
-            curves,
-            self.policy.hysteresis,
-            self.policy.temperature_average_seconds,
-        ) {
+        if let Err(error) = self
+            .controller
+            .enable(curves, hysteresis, temperature_average_seconds)
+        {
             return Err(self.fail_and_release(error));
         }
         self.snapshot.held = false;
@@ -264,12 +209,15 @@ where
         }
     }
 
+    /// Whether the EC needs periodic attention: a release to retry or a
+    /// curve to follow.
+    fn needs_tick(&self) -> bool {
+        self.release_pending || (self.controller.direct_enabled() && !self.snapshot.held)
+    }
+
     fn tick(&mut self, now: Instant) {
         if self.release_pending {
             let _ = self.release();
-            return;
-        }
-        if self.snapshot.held || !self.controller.direct_enabled() {
             return;
         }
         let temperature = match (self.temperature)() {
@@ -328,12 +276,8 @@ where
 
     fn command(&mut self, command: Command) {
         match command {
-            Command::SetPolicy(policy, reply) => {
-                self.policy = policy;
-                let _ = reply.send(Ok(()));
-            }
-            Command::InstallPrime(curves, reply) => {
-                let _ = reply.send(self.install_and_prime(curves));
+            Command::InstallPrime(curves, hysteresis, average_seconds, reply) => {
+                let _ = reply.send(self.install_and_prime(curves, hysteresis, average_seconds));
             }
             Command::Hold(reply) => {
                 let _ = reply.send(Ok(self.hold()));
@@ -350,29 +294,29 @@ where
         }
     }
 
-    fn run(
-        mut self,
-        commands: Receiver<Command>,
-        shutdown_requested: Arc<AtomicBool>,
-        shutdown_result: SyncSender<Result<(), String>>,
-    ) {
-        while !shutdown_requested.load(Ordering::Acquire) {
-            let now = Instant::now();
-            if now >= self.next_tick {
-                self.tick(now);
-                self.next_tick += DIRECT_TICK_INTERVAL;
-                if self.next_tick <= now {
-                    self.next_tick = now + DIRECT_TICK_INTERVAL;
+    fn run(mut self, commands: Receiver<Command>) {
+        let mut next_tick = Instant::now();
+        loop {
+            let received = if self.needs_tick() {
+                let now = Instant::now();
+                if now >= next_tick {
+                    self.tick(now);
+                    next_tick = now + DIRECT_TICK_INTERVAL;
                 }
-                continue;
-            }
-            match commands.recv_timeout(self.next_tick - now) {
+                commands.recv_timeout(next_tick.saturating_duration_since(Instant::now()))
+            } else {
+                // Firmware owns the fans, so sleep until the next command.
+                let received = commands.recv().map_err(RecvTimeoutError::from);
+                next_tick = Instant::now() + DIRECT_TICK_INTERVAL;
+                received
+            };
+            match received {
                 Ok(command) => self.command(command),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-        let _ = shutdown_result.send(self.release().map(|_| ()));
+        let _ = self.release();
     }
 }
 
@@ -387,10 +331,7 @@ where
     F: FnOnce() -> Result<Controller<P>, String> + Send + 'static,
 {
     let (commands, receiver) = mpsc::sync_channel(COMMAND_CAPACITY);
-    let shutdown_requested = Arc::new(AtomicBool::new(false));
-    let (shutdown_result, shutdown_receiver) = mpsc::sync_channel(1);
     let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
-    let owner_shutdown_requested = Arc::clone(&shutdown_requested);
     let owner = thread::Builder::new()
         .name("z13helper-direct-fan".into())
         .spawn(move || {
@@ -416,45 +357,27 @@ where
             let started = probe.is_ok();
             let _ = ready_sender.send(probe);
             if started {
-                owner.run(receiver, owner_shutdown_requested, shutdown_result);
+                owner.run(receiver);
             }
         })
         .map_err(|error| error.to_string())?;
+    // From here a startup failure drops the runtime, which joins the owner:
+    // it may already have acquired raw EC ownership.
+    let runtime = DirectRuntime {
+        commands: Some(commands),
+        owner: Some(owner),
+    };
 
-    let ready = ready_receiver
+    let probe = ready_receiver
         .recv_timeout(STARTUP_TIMEOUT)
         .unwrap_or_else(|error| {
             Err(match error {
-                mpsc::RecvTimeoutError::Timeout => "direct runtime startup timed out",
-                mpsc::RecvTimeoutError::Disconnected => {
-                    "direct runtime owner stopped during startup"
-                }
+                RecvTimeoutError::Timeout => "direct runtime startup timed out",
+                RecvTimeoutError::Disconnected => "direct runtime owner stopped during startup",
             }
             .to_owned())
-        });
-    let probe = match ready {
-        Ok(probe) => probe,
-        Err(error) => {
-            // The factory may have acquired raw EC ownership before startup
-            // failed or stalled. Never detach that late owner: ask it to
-            // release, disconnect its command queue, and join it before
-            // reporting startup failure.
-            shutdown_requested.store(true, Ordering::Release);
-            drop(commands);
-            let _ = owner.join();
-            return Err(error);
-        }
-    };
-    Ok((
-        DirectRuntime {
-            commands,
-            shutdown_requested,
-            shutdown_result: shutdown_receiver,
-            owner: Some(owner),
-            shutdown: false,
-        },
-        probe,
-    ))
+        })?;
+    Ok((runtime, probe))
 }
 
 impl DirectRuntime {
@@ -568,8 +491,9 @@ mod tests {
         let writes = Arc::clone(&io.writes);
         let controller = Controller::new(EcMailbox::new(io));
         let (mut runtime, _) = DirectRuntime::fake(controller, || Ok(60_000));
-        runtime.set_policy(FanHysteresis::default(), 0).unwrap();
-        runtime.install_and_prime([curve(100), curve(120)]).unwrap();
+        runtime
+            .install_and_prime([curve(100), curve(120)], FanHysteresis::default(), 0)
+            .unwrap();
         runtime.release().unwrap();
         let modes = mode_values(&writes.lock().unwrap());
         assert_eq!(modes, [true as u8, false as u8]);
@@ -585,14 +509,19 @@ mod tests {
         let fail_writes = Arc::clone(&io.fail_writes);
         let controller = Controller::new(EcMailbox::new(io));
         let (mut runtime, _) = DirectRuntime::fake(controller, || Ok(60_000));
-        runtime.set_policy(FanHysteresis::default(), 0).unwrap();
-        runtime.install_and_prime([curve(100), curve(100)]).unwrap();
+        runtime
+            .install_and_prime([curve(100), curve(100)], FanHysteresis::default(), 0)
+            .unwrap();
         runtime.release().unwrap();
 
         // Both mailbox attempts of the enable fail; it may still have reached
         // the EC, so the failure path must write automatic mode again.
         fail_writes.store(2, Ordering::SeqCst);
-        assert!(runtime.install_and_prime([curve(100), curve(100)]).is_err());
+        assert!(
+            runtime
+                .install_and_prime([curve(100), curve(100)], FanHysteresis::default(), 0)
+                .is_err()
+        );
         assert_eq!(
             mode_values(&writes.lock().unwrap()),
             [true as u8, false as u8, false as u8]
@@ -604,8 +533,9 @@ mod tests {
         let (block, entered, temperature) = blocking_temperature();
         let controller = Controller::new(EcMailbox::new(FakeIo::default()));
         let (mut runtime, _) = DirectRuntime::fake(controller, temperature);
-        runtime.set_policy(FanHysteresis::default(), 0).unwrap();
-        runtime.install_and_prime([curve(100), curve(100)]).unwrap();
+        runtime
+            .install_and_prime([curve(100), curve(100)], FanHysteresis::default(), 0)
+            .unwrap();
         block.store(true, Ordering::SeqCst);
         while !entered.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(1));
@@ -631,9 +561,12 @@ mod tests {
             times.lock().unwrap().push(Instant::now());
             Ok(current_temperature.load(Ordering::SeqCst) as i32)
         });
-        runtime.set_policy(FanHysteresis::default(), 0).unwrap();
         runtime
-            .install_and_prime([changing_curve(), changing_curve()])
+            .install_and_prime(
+                [changing_curve(), changing_curve()],
+                FanHysteresis::default(),
+                0,
+            )
             .unwrap();
         let before_hold = runtime.snapshot().unwrap();
         assert_eq!(before_hold.last_safe_duty, [100, 100]);
@@ -664,37 +597,71 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_is_idempotent_and_snapshot_errors_after_owner_exit() {
+    fn owner_reads_no_sensor_while_direct_control_is_off() {
+        let reads = Arc::new(AtomicUsize::new(0));
+        let sensor_reads = Arc::clone(&reads);
         let controller = Controller::new(EcMailbox::new(FakeIo::default()));
-        let (mut runtime, _) = DirectRuntime::fake(controller, || Ok(60_000));
-        runtime.shutdown().unwrap();
-        runtime.shutdown().unwrap();
-        assert!(runtime.snapshot().is_err());
+        let (mut runtime, _) = DirectRuntime::fake(controller, move || {
+            sensor_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(60_000)
+        });
+        thread::sleep(DIRECT_TICK_INTERVAL * 2);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+
+        runtime
+            .install_and_prime([curve(100), curve(100)], FanHysteresis::default(), 0)
+            .unwrap();
+        runtime.release().unwrap();
+        let after_release = reads.load(Ordering::SeqCst);
+        thread::sleep(DIRECT_TICK_INTERVAL * 2);
+        assert_eq!(reads.load(Ordering::SeqCst), after_release);
     }
 
     #[test]
-    fn shutdown_timeout_retains_owner_until_release_completes() {
+    fn failed_release_is_retried_without_another_command() {
+        let io = FakeIo::default();
+        let writes = Arc::clone(&io.writes);
+        let fail_writes = Arc::clone(&io.fail_writes);
+        let controller = Controller::new(EcMailbox::new(io));
+        let (mut runtime, _) = DirectRuntime::fake(controller, || Ok(60_000));
+        runtime
+            .install_and_prime([curve(100), curve(100)], FanHysteresis::default(), 0)
+            .unwrap();
+        fail_writes.store(2, Ordering::SeqCst);
+        assert!(runtime.release().is_err());
+        thread::sleep(DIRECT_TICK_INTERVAL * 2);
+        assert_eq!(
+            mode_values(&writes.lock().unwrap()),
+            [true as u8, false as u8]
+        );
+        assert!(!runtime.snapshot().unwrap().enabled);
+    }
+
+    #[test]
+    fn drop_waits_for_the_owner_to_release_direct_control() {
         let (block, entered, temperature) = blocking_temperature();
-        let controller = Controller::new(EcMailbox::new(FakeIo::default()));
+        let io = FakeIo::default();
+        let writes = Arc::clone(&io.writes);
+        let controller = Controller::new(EcMailbox::new(io));
         let (mut runtime, _) = DirectRuntime::fake(controller, temperature);
-        runtime.set_policy(FanHysteresis::default(), 0).unwrap();
-        runtime.install_and_prime([curve(100), curve(100)]).unwrap();
+        runtime
+            .install_and_prime([curve(100), curve(100)], FanHysteresis::default(), 0)
+            .unwrap();
         block.store(true, Ordering::SeqCst);
         while !entered.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(1));
         }
-
-        runtime.shutdown_requested.store(true, Ordering::Release);
-        let timeout = runtime.shutdown_with_timeout(Duration::from_millis(10));
-        assert!(timeout.is_err());
-        assert!(runtime.owner.is_some());
-
-        block.store(false, Ordering::SeqCst);
-        runtime
-            .shutdown_with_timeout(Duration::from_secs(1))
-            .unwrap();
-        assert!(runtime.owner.is_none());
-        runtime.shutdown().unwrap();
+        // The owner is parked inside a tick, so drop must outlast it.
+        let unblock = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            block.store(false, Ordering::SeqCst);
+        });
+        drop(runtime);
+        assert_eq!(
+            mode_values(&writes.lock().unwrap()),
+            [true as u8, false as u8]
+        );
+        unblock.join().unwrap();
     }
 
     #[test]
@@ -709,8 +676,9 @@ mod tests {
                 Ok(60_000)
             }
         });
-        runtime.set_policy(FanHysteresis::default(), 0).unwrap();
-        runtime.install_and_prime([curve(100), curve(100)]).unwrap();
+        runtime
+            .install_and_prime([curve(100), curve(100)], FanHysteresis::default(), 0)
+            .unwrap();
         fail.store(true, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(350));
         let snapshot = runtime.snapshot().unwrap();

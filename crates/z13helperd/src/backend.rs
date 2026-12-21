@@ -96,14 +96,10 @@ impl PlatformHardware {
         hysteresis: FanHysteresis,
         temperature_average_seconds: u8,
         disable_high_power: bool,
-    ) -> Result<(), String> {
-        // Fields first: Backend restores the committed policy through this
-        // call and must get the override flag back even if the owner fails.
+    ) {
         self.fan_hysteresis = hysteresis;
         self.fan_temperature_average_seconds = temperature_average_seconds;
         self.disable_high_power_fan_protection = disable_high_power;
-        self.direct
-            .set_policy(hysteresis, temperature_average_seconds)
     }
 
     fn observed_temperature_c(&mut self) -> Option<i32> {
@@ -243,29 +239,6 @@ impl PlatformHardware {
     }
 }
 
-trait ShutdownHardware {
-    fn release_direct_for_shutdown(&mut self) -> Result<(), String>;
-    fn on_battery_for_shutdown(&self) -> Result<bool, String>;
-}
-
-impl ShutdownHardware for PlatformHardware {
-    fn release_direct_for_shutdown(&mut self) -> Result<(), String> {
-        self.release_direct()
-    }
-
-    fn on_battery_for_shutdown(&self) -> Result<bool, String> {
-        self.sysfs.on_battery()
-    }
-}
-
-fn shutdown_hardware_actions(
-    hardware: &mut impl ShutdownHardware,
-) -> (Result<(), String>, Result<bool, String>) {
-    let release = hardware.release_direct_for_shutdown();
-    let power_source = hardware.on_battery_for_shutdown();
-    (release, power_source)
-}
-
 impl Daemon for PlatformHardware {
     fn ppd_set(&mut self, profile: Option<&str>) -> Result<Option<String>, DaemonError> {
         let Some(profile) = profile else {
@@ -305,7 +278,11 @@ impl Daemon for PlatformHardware {
         effective_pl1: u32,
     ) -> Result<(), DaemonError> {
         let written = self.fan_curves_for_hardware(curves, effective_pl1);
-        match self.direct.install_and_prime(written) {
+        match self.direct.install_and_prime(
+            written,
+            self.fan_hysteresis,
+            self.fan_temperature_average_seconds,
+        ) {
             Ok(snapshot) => {
                 self.sync_direct_snapshot(snapshot);
                 Ok(())
@@ -476,14 +453,11 @@ impl Backend {
         self.prevalidate(&request)?;
         let previous_persisted = self.persisted.clone();
         let previous = self.persisted.desired.clone();
-        if let Err(error) = self.hardware.set_fan_policy(
+        self.hardware.set_fan_policy(
             request.fan_hysteresis,
             request.fan_temperature_average_seconds,
             request.disable_high_power_fan_protection,
-        ) {
-            self.restore_committed_fan_policy();
-            return Err(DaemonError::Rejected(error));
-        }
+        );
         let warnings = match apply_request(&mut self.hardware, &request) {
             Ok(warnings) => warnings,
             Err(error) => {
@@ -642,15 +616,14 @@ impl Backend {
         })();
 
         let restore = match restore_plan {
-            FactoryQueryRestore::Desired(previous) => self
-                .hardware
-                .set_fan_policy(
+            FactoryQueryRestore::Desired(previous) => {
+                self.hardware.set_fan_policy(
                     previous.fan_hysteresis,
                     previous.fan_temperature_average_seconds,
                     previous.disable_high_power_fan_protection,
-                )
-                .map_err(DaemonError::Rejected)
-                .and_then(|_| apply_request(&mut self.hardware, &previous).map(|_| ())),
+                );
+                apply_request(&mut self.hardware, &previous).map(|_| ())
+            }
             FactoryQueryRestore::PpdStock {
                 profile: original_ppd,
                 tdp,
@@ -835,11 +808,11 @@ impl Backend {
     }
 
     pub fn shutdown(&mut self) {
-        let (release, power_source) = shutdown_hardware_actions(&mut self.hardware);
-        if let Err(error) = release {
+        // Release EC control before anything else can delay it.
+        if let Err(error) = self.hardware.release_direct() {
             tracing::error!(%error, "failed to release EC control during shutdown");
         }
-        self.suspended_on_battery = match power_source {
+        self.suspended_on_battery = match self.hardware.sysfs.on_battery() {
             Ok(on_battery) => Some(on_battery),
             Err(error) => {
                 tracing::debug!(%error, "could not record power source before suspend");
@@ -1122,11 +1095,10 @@ impl Backend {
     }
 
     /// Point the hardware fan policy, including the high-power override that
-    /// release checks trust, back at the committed request. `set_fan_policy`
-    /// records the fields even when the direct owner rejects the policy.
+    /// release checks trust, back at the committed request.
     fn restore_committed_fan_policy(&mut self) {
         let committed = self.fan_protection_snapshot();
-        let _ = self.hardware.set_fan_policy(
+        self.hardware.set_fan_policy(
             committed.hysteresis,
             committed.temperature_average_seconds,
             committed.disable_high_power_fan_protection,
@@ -1148,7 +1120,7 @@ impl Backend {
             snapshot.hysteresis,
             snapshot.temperature_average_seconds,
             false,
-        )?;
+        );
         self.hardware.sysfs.set_firmware_curves(&protected)?;
         self.hardware.release_direct()?;
         // Restoring the old override flag is safe only after the protected
@@ -1171,7 +1143,7 @@ impl Backend {
                 request.fan_hysteresis,
                 request.fan_temperature_average_seconds,
                 request.disable_high_power_fan_protection,
-            )?;
+            );
             let Err(error) = set_fans(&mut self.hardware, request) else {
                 return Ok(());
             };
@@ -1436,11 +1408,10 @@ fn validate_manual_undervolt(offset: i32, available: bool) -> Result<(), DaemonE
 #[cfg(test)]
 mod tests {
     use super::{
-        Backend, FactoryQueryRestore, MAX_WARNINGS, PersistenceMode, PlatformHardware,
-        ShutdownHardware, StateWriter, effective_battery_limit, factory_query_restore_plan,
-        firmware_transition, loaded_state, normalize_factory_curve_profiles,
-        one_time_charge_is_complete, power_source_changed, push_warning, shutdown_hardware_actions,
-        stock_tdp, validate_factory_curve_query_power, validate_fan_release_power,
+        Backend, FactoryQueryRestore, MAX_WARNINGS, PersistenceMode, PlatformHardware, StateWriter,
+        effective_battery_limit, factory_query_restore_plan, firmware_transition, loaded_state,
+        normalize_factory_curve_profiles, one_time_charge_is_complete, power_source_changed,
+        push_warning, stock_tdp, validate_factory_curve_query_power, validate_fan_release_power,
         validate_manual_undervolt,
     };
     use crate::aura::AuraDevices;
@@ -1448,11 +1419,9 @@ mod tests {
     use crate::ec::{EcMailbox, PortIo};
     use crate::state::{PersistedState, StateLoadError};
     use crate::sysfs::Sysfs;
-    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::fs;
     use std::io;
-    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use z13helper_core::curve::Curve;
@@ -1671,7 +1640,11 @@ mod tests {
         backend
             .hardware
             .direct
-            .install_and_prime([transition_curve(), transition_curve()])
+            .install_and_prime(
+                [transition_curve(), transition_curve()],
+                Default::default(),
+                z13helper_core::profile::default_fan_temperature_average_seconds(),
+            )
             .unwrap();
         fail.store(true, Ordering::SeqCst);
         std::thread::sleep(std::time::Duration::from_millis(350));
@@ -1972,7 +1945,11 @@ mod tests {
         let controller = crate::service::Controller::new(EcMailbox::new(io));
         let (mut direct, _) = DirectRuntime::fake(controller, || Ok(60_000));
         direct
-            .install_and_prime([transition_curve(), transition_curve()])
+            .install_and_prime(
+                [transition_curve(), transition_curve()],
+                Default::default(),
+                z13helper_core::profile::default_fan_temperature_average_seconds(),
+            )
             .unwrap();
         events.lock().unwrap().clear();
 
@@ -1995,7 +1972,11 @@ mod tests {
         let controller = crate::service::Controller::new(EcMailbox::new(io));
         let (mut direct, _) = DirectRuntime::fake(controller, || Ok(60_000));
         direct
-            .install_and_prime([transition_curve(), transition_curve()])
+            .install_and_prime(
+                [transition_curve(), transition_curve()],
+                Default::default(),
+                z13helper_core::profile::default_fan_temperature_average_seconds(),
+            )
             .unwrap();
         events.lock().unwrap().clear();
 
@@ -2013,30 +1994,21 @@ mod tests {
         assert_eq!(snapshot.last_safe_duty, [100, 100]);
     }
 
-    struct ShutdownFake {
-        actions: Rc<RefCell<Vec<&'static str>>>,
-    }
-
-    impl ShutdownHardware for ShutdownFake {
-        fn release_direct_for_shutdown(&mut self) -> Result<(), String> {
-            self.actions.borrow_mut().push("release-direct");
-            Ok(())
-        }
-
-        fn on_battery_for_shutdown(&self) -> Result<bool, String> {
-            self.actions.borrow_mut().push("power-source");
-            Ok(false)
-        }
-    }
-
     #[test]
-    fn shutdown_sequence_releases_direct_control_before_power_observation() {
-        let actions = Rc::new(RefCell::new(Vec::new()));
-        let mut fake = ShutdownFake {
-            actions: Rc::clone(&actions),
-        };
-        let _ = shutdown_hardware_actions(&mut fake);
-        assert_eq!(*actions.borrow(), ["release-direct", "power-source"]);
+    fn shutdown_releases_direct_control() {
+        let mut backend = test_backend(PersistedState::default(), memory_store());
+        backend
+            .hardware
+            .direct
+            .install_and_prime(
+                [transition_curve(), transition_curve()],
+                Default::default(),
+                z13helper_core::profile::default_fan_temperature_average_seconds(),
+            )
+            .unwrap();
+        backend.shutdown();
+        assert!(!backend.hardware.direct.snapshot().unwrap().enabled);
+        assert!(!backend.persisted.state.degraded);
     }
 
     #[test]
