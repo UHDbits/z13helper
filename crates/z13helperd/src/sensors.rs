@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use thiserror::Error;
 
@@ -29,8 +30,12 @@ pub enum SensorError {
 /// Lightweight direct-control sensor read. This deliberately does not require
 /// both RPM files or platform power telemetry: a missing telemetry endpoint
 /// must not delay or release otherwise healthy direct fan protection.
+///
+/// The 250 ms control loop calls this, so the sensor found first is reused and
+/// only looked up again once it stops reading, as after a driver reload.
 pub fn read_temperature_millic() -> Result<i32, SensorError> {
-    read_temperature_millic_from(Path::new(HWMON_ROOT))
+    static SENSOR: Mutex<Option<PathBuf>> = Mutex::new(None);
+    read_temperature_millic_from(Path::new(HWMON_ROOT), &mut SENSOR.lock().unwrap())
 }
 
 pub fn read_fan_rpms() -> Result<[u32; 2], SensorError> {
@@ -92,7 +97,28 @@ fn hwmon_dirs(root: &Path, name: &str) -> Result<Vec<PathBuf>, SensorError> {
     Ok(directories)
 }
 
-pub fn read_temperature_millic_from(root: &Path) -> Result<i32, SensorError> {
+fn read_temperature_millic_from(
+    root: &Path,
+    sensor: &mut Option<PathBuf>,
+) -> Result<i32, SensorError> {
+    if let Some(path) = sensor.as_deref()
+        && let Ok(temperature) = read_temperature(path)
+    {
+        return Ok(temperature);
+    }
+    let path = temperature_input(root)?;
+    let temperature = read_temperature(&path)?;
+    *sensor = Some(path);
+    Ok(temperature)
+}
+
+fn read_temperature(path: &Path) -> Result<i32, SensorError> {
+    let value =
+        i32::try_from(read_i64(path)?).map_err(|_| SensorError::Invalid(path.to_owned()))?;
+    credible_temperature(value)
+}
+
+fn temperature_input(root: &Path) -> Result<PathBuf, SensorError> {
     let mut temperature = None;
     let mut fallback_temperature = None;
     for directory in hwmon_dirs(root, "k10temp")? {
@@ -110,14 +136,12 @@ pub fn read_temperature_millic_from(root: &Path) -> Result<i32, SensorError> {
             }
         }
     }
-    let path = temperature
+    temperature
         .or(fallback_temperature)
-        .ok_or(SensorError::TemperatureMissing)?;
-    let value = i32::try_from(read_i64(&path)?).map_err(|_| SensorError::Invalid(path))?;
-    credible_temperature(value)
+        .ok_or(SensorError::TemperatureMissing)
 }
 
-pub fn read_fan_rpms_from(root: &Path) -> Result<[u32; 2], SensorError> {
+fn read_fan_rpms_from(root: &Path) -> Result<[u32; 2], SensorError> {
     // Only the asus-wmi hwmon reports the Z13 fans; other devices' fanN_input
     // (and their read errors) are unrelated.
     let mut rpms = Vec::new();
@@ -204,6 +228,29 @@ mod tests {
         tree.write("hwmon0/name", "k10temp\n");
         tree.write("hwmon0/temp1_label", "Tctl\n");
         tree.write("hwmon0/temp1_input", "67500\n");
-        assert_eq!(read_temperature_millic_from(&tree.0).unwrap(), 67_500);
+        assert_eq!(
+            read_temperature_millic_from(&tree.0, &mut None).unwrap(),
+            67_500
+        );
+    }
+
+    #[test]
+    fn temperature_sensor_is_reused_until_it_stops_reading() {
+        let tree = TempTree::new();
+        tree.write("hwmon1/name", "k10temp\n");
+        tree.write("hwmon1/temp1_input", "50000\n");
+        let mut sensor = None;
+        let read = |sensor: &mut _| read_temperature_millic_from(&tree.0, sensor);
+        assert_eq!(read(&mut sensor).unwrap(), 50_000);
+
+        // A second candidate is not even looked at while the first one reads.
+        tree.write("hwmon0/name", "k10temp\n");
+        tree.write("hwmon0/temp1_input", "60000\n");
+        assert_eq!(read(&mut sensor).unwrap(), 50_000);
+
+        fs::remove_dir_all(tree.0.join("hwmon1")).unwrap();
+        assert_eq!(read(&mut sensor).unwrap(), 60_000);
+        fs::remove_dir_all(tree.0.join("hwmon0")).unwrap();
+        assert!(read(&mut sensor).is_err());
     }
 }
