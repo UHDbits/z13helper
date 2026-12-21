@@ -2,7 +2,6 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::ops::RangeInclusive;
-use std::sync::mpsc::Receiver;
 
 use z13helper_client::{Client, ClientId, DaemonError};
 use z13helper_core::{
@@ -181,13 +180,11 @@ fn print_ok() -> Result<(), String> {
     print_json(&serde_json::json!({ "ok": true }))
 }
 
-fn watch_events(events: Receiver<DaemonEvent>) -> Result<(), String> {
-    loop {
-        match events.recv() {
-            Ok(event) => print_json(&event)?,
-            Err(_) => return Err("watch subscription disconnected".into()),
-        }
+fn watch_events(events: impl Iterator<Item = DaemonEvent>) -> Result<(), String> {
+    for event in events {
+        print_json(&event)?;
     }
+    Err("watch subscription disconnected".into())
 }
 
 fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
@@ -224,8 +221,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
             let event = args.first().map(String::as_str).unwrap_or("state-changed");
             let event = EventTopic::parse(event)
                 .ok_or_else(|| format!("unknown subscription event {event:?}"))?;
-            let (events, _cancel) = client.subscribe(&[event])?;
-            watch_events(events)?;
+            watch_events(client.subscribe(&[event])?)?;
         }
         "apply" => {
             expect_arity("apply", &args, 1..=1)?;
@@ -378,10 +374,8 @@ mod tests {
 
     #[test]
     fn watch_disconnect_is_an_error() {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        drop(sender);
         assert_eq!(
-            watch_events(receiver).unwrap_err(),
+            watch_events(std::iter::empty()).unwrap_err(),
             "watch subscription disconnected"
         );
     }

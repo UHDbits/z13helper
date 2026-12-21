@@ -2,6 +2,6 @@
 
 mod client;
 
-pub use client::{Client, SubscribeCancel};
+pub use client::{Client, Subscription};
 pub use z13helper_core::DaemonError;
 pub use z13helper_core::protocol::ClientId;

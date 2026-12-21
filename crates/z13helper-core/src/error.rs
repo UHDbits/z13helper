@@ -27,13 +27,10 @@ pub enum DaemonError {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ErrorCode {
-    NotRunning,
-    PermissionDenied,
+    /// The request expired in the queue and never started.
     Timeout,
     Rejected,
     Protocol,
-    Unsupported,
-    Degraded,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

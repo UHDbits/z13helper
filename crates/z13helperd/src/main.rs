@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use z13helper_core::error::ErrorCode;
 use z13helper_core::protocol::{
-    DaemonEvent, DaemonEventKind, EventTopic, MAX_FRAME_BYTES, PROTOCOL_VERSION, RequestOutcome,
-    WireResponse,
+    Command, DaemonEvent, DaemonEventKind, EventTopic, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+    RequestId, RequestOutcome, WireResponse,
 };
 use z13helperd::ec::{EcMailbox, LinuxPortIo};
 use z13helperd::executor::{
@@ -24,7 +24,7 @@ use z13helperd::executor::{
 };
 use z13helperd::hotplug::HidrawWatch;
 use z13helperd::input::{ControllerCapture, spawn_button_watcher};
-use z13helperd::protocol::{Dispatch, Effect, Reply, parse_line};
+use z13helperd::protocol::{parse_request, validate_subscription};
 use z13helperd::resume::{SleepEvent, spawn_resume_watcher};
 use z13helperd::service::{Controller, MODEL};
 use z13helperd::wake;
@@ -199,6 +199,7 @@ fn read_request_frame(reader: &mut impl BufRead) -> Result<Option<String>> {
     Ok(Some(line))
 }
 
+/// Serve the one request a connection carries.
 fn handle_client(mut stream: UnixStream, shared: &Shared) -> Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(DeadlineReader {
@@ -208,164 +209,111 @@ fn handle_client(mut stream: UnixStream, shared: &Shared) -> Result<()> {
     let Some(line) = read_request_frame(&mut reader)? else {
         return Ok(());
     };
-    let dispatch = parse_line(line.trim_end());
-    if !lifecycle_is_active(&shared.lifecycle) {
-        let request_id = match &dispatch {
-            Dispatch::Reply(reply) => reply.response.request_id,
-            Dispatch::Subscribe { request_id, .. }
-            | Dispatch::OutcomeQuery { request_id, .. }
-            | Dispatch::Command { request_id, .. } => Some(*request_id),
-        };
-        write_response(
-            &mut stream,
-            &WireResponse::failure(
-                request_id,
-                ErrorCode::Rejected,
-                "daemon is suspended or shutting down",
-            ),
-        )?;
-        return Ok(());
-    }
-    match dispatch {
-        Dispatch::Reply(reply) => {
-            let Reply {
-                client_id,
-                response,
-                effects,
-            } = *reply;
-            if response.ok
-                && let Some(client_id) = client_id
-                && let Some(request_id) = response.request_id
-            {
-                let key = OutcomeKey::new(client_id, request_id);
-                if let Some(existing) = shared.executor.begin_immediate(key) {
-                    write_response(&mut stream, &existing)?;
-                    return Ok(());
-                }
-                commit_effects(&effects, shared);
-                shared.executor.complete_immediate(key, response.clone());
-            }
-            write_response(&mut stream, &response)?;
+    let request = match parse_request(line.trim_end()) {
+        Ok(request) => request,
+        Err(response) => return write_response(&mut stream, &response),
+    };
+    let request_id = request.request_id;
+    let rejected =
+        |message: &str| WireResponse::failure(Some(request_id), ErrorCode::Rejected, message);
+    let response = match request.command {
+        _ if !lifecycle_is_active(&shared.lifecycle) => {
+            rejected("daemon is suspended or shutting down")
         }
-        Dispatch::Subscribe {
-            client_id: _,
-            request_id,
-            events,
-        } => {
-            // Acknowledge under the lock: no event is lost before registration.
-            // The ack is this socket's first write, so it cannot block.
-            let mut subscribers = shared.subscribers.lock().unwrap();
-            if subscribers.len() >= MAX_SUBSCRIBERS {
-                let response = WireResponse::failure(
-                    Some(request_id),
-                    ErrorCode::Rejected,
-                    "too many active subscriptions",
-                );
-                write_response(&mut stream, &response)?;
-                return Ok(());
-            }
-            write_response(&mut stream, &WireResponse::success(request_id))?;
-            stream.set_nonblocking(true)?;
-            subscribers.push(Subscriber { events, stream });
+        Command::SetControllerCapture { enabled } => {
+            shared.capture.request(enabled);
+            WireResponse::success(request_id)
         }
-        Dispatch::OutcomeQuery {
-            request_id,
+        Command::GetOutcome {
             target_client_id,
-            target,
-        } => {
-            let response = shared
-                .executor
-                .lookup_outcome(OutcomeKey::new(target_client_id, target), request_id)
-                .unwrap_or_else(|| {
-                    WireResponse::failure(
-                        Some(request_id),
-                        ErrorCode::Rejected,
-                        "request outcome is unknown or has expired from the bounded cache",
-                    )
-                });
-            write_response(&mut stream, &response)?;
+            target_request_id,
+        } => shared
+            .executor
+            .lookup_outcome(
+                OutcomeKey::new(target_client_id, target_request_id),
+                request_id,
+            )
+            .unwrap_or_else(|| {
+                rejected("request outcome is unknown or has expired from the bounded cache")
+            }),
+        Command::Subscribe { events } => match validate_subscription(&events) {
+            Ok(()) => return subscribe(stream, request_id, events, &shared.subscribers),
+            Err(message) => rejected(&message),
+        },
+        command => {
+            let key = OutcomeKey::new(request.client_id, request_id);
+            return run_command(stream, key, command, &shared.executor);
         }
-        Dispatch::Command {
-            client_id,
-            request_id,
-            command,
-            effects,
-        } => {
-            let peer = stream.try_clone().context("duplicate client stream")?;
-            let submission = match shared.executor.submit_command(
-                OutcomeKey::new(client_id, request_id),
-                *command,
-                effects,
-                peer,
-                Instant::now() + REQUEST_QUEUE_DEADLINE,
-            ) {
-                Ok(receiver) => receiver,
-                Err(error) => {
-                    write_response(
-                        &mut stream,
-                        &WireResponse::failure(
-                            Some(request_id),
-                            ErrorCode::Rejected,
-                            error.message(),
-                        ),
-                    )?;
-                    return Ok(());
-                }
-            };
-            let receiver = match submission {
-                CommandSubmission::Existing(response) => {
-                    write_response(&mut stream, &response)?;
-                    return Ok(());
-                }
-                CommandSubmission::Accepted(receiver) => receiver,
-            };
-            write_response(
-                &mut stream,
-                &WireResponse::progress(request_id, RequestOutcome::Queued),
-            )?;
-            loop {
-                let response = match receiver.recv_timeout(BACKEND_RESPONSE_TIMEOUT) {
-                    Ok(response) => response,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        tracing::warn!(
-                            request_id = request_id.get(),
-                            "backend request response timed out; outcome is unknown"
-                        );
-                        return Ok(());
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        tracing::warn!(
-                            request_id = request_id.get(),
-                            "backend executor stopped before completing request"
-                        );
-                        return Ok(());
-                    }
-                };
-                let terminal = matches!(
-                    response.outcome,
-                    RequestOutcome::Completed
-                        | RequestOutcome::Expired
-                        | RequestOutcome::Disconnected
-                );
-                // Effects are published by the owner before the completed
-                // response is sent. A failed write cannot hide a commit.
-                write_response(&mut stream, &response)?;
-                if terminal {
-                    break;
-                }
-            }
-        }
+    };
+    write_response(&mut stream, &response)
+}
+
+fn subscribe(
+    mut stream: UnixStream,
+    request_id: RequestId,
+    events: Vec<EventTopic>,
+    subscribers: &Mutex<Vec<Subscriber>>,
+) -> Result<()> {
+    // Acknowledge under the lock, so no event is lost before registration. This
+    // is the socket's first write, so it fits the empty buffer without blocking.
+    let mut subscribers = subscribers.lock().unwrap();
+    if subscribers.len() >= MAX_SUBSCRIBERS {
+        let response = WireResponse::failure(
+            Some(request_id),
+            ErrorCode::Rejected,
+            "too many active subscriptions",
+        );
+        return write_response(&mut stream, &response);
     }
+    write_response(&mut stream, &WireResponse::success(request_id))?;
+    stream.set_nonblocking(true)?;
+    subscribers.push(Subscriber { events, stream });
     Ok(())
 }
 
-fn commit_effects(effects: &[Effect], shared: &Shared) {
-    for effect in effects {
-        match *effect {
-            Effect::StateChanged => {
-                broadcast(&shared.subscribers, event(DaemonEventKind::StateChanged));
+/// Queue `command` for the hardware owner and relay its progress.
+fn run_command(
+    mut stream: UnixStream,
+    key: OutcomeKey,
+    command: Command,
+    executor: &BackendExecutor,
+) -> Result<()> {
+    let request_id = key.request_id;
+    let peer = stream.try_clone().context("duplicate client stream")?;
+    let deadline = Instant::now() + REQUEST_QUEUE_DEADLINE;
+    let receiver = match executor.submit_command(key, command, peer, deadline) {
+        Ok(CommandSubmission::Accepted(receiver)) => receiver,
+        Ok(CommandSubmission::Existing(response)) => {
+            return write_response(&mut stream, &response);
+        }
+        Err(error) => {
+            let response =
+                WireResponse::failure(Some(request_id), ErrorCode::Rejected, error.message());
+            return write_response(&mut stream, &response);
+        }
+    };
+    let queued = WireResponse::progress(request_id, RequestOutcome::Queued);
+    write_response(&mut stream, &queued)?;
+    loop {
+        let response = match receiver.recv_timeout(BACKEND_RESPONSE_TIMEOUT) {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    request_id = request_id.get(),
+                    "no backend response; request outcome is unknown"
+                );
+                return Ok(());
             }
-            Effect::ControllerCapture(enabled) => shared.capture.request(enabled),
+        };
+        // The owner publishes state changes before the completed response, so
+        // a failed write here cannot hide a commit.
+        write_response(&mut stream, &response)?;
+        if !matches!(
+            response.outcome,
+            RequestOutcome::Queued | RequestOutcome::Started
+        ) {
+            return Ok(());
         }
     }
 }
@@ -636,18 +584,8 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Barrier, DeadlineReader, Lifecycle, MAX_ACTIVE_CLIENTS, MAX_FRAME_BYTES, SingletonLock,
-        WireResponse, bind_socket, encode_frame, lifecycle_is_active, next_barrier,
-        read_request_frame, reconcile_failed_suspend, reserve_slot,
-    };
-    use std::fs;
-    use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::PathBuf;
-    use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-    use z13helper_core::error::ErrorCode;
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     static NEXT_TEST_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -785,6 +723,39 @@ mod tests {
         assert_eq!(next_barrier(&lifecycle, true, None), Some(Barrier::Resume));
         assert_eq!(next_barrier(&lifecycle, true, Some(true)), None);
         assert_eq!(*lifecycle.lock().unwrap(), Lifecycle::Active);
+    }
+
+    #[test]
+    fn subscriptions_are_acknowledged_first_and_capped() {
+        let subscribers = Mutex::new(Vec::new());
+        let request_id = RequestId::new(1).unwrap();
+        let mut peers = Vec::new();
+        for index in 0..=MAX_SUBSCRIBERS {
+            let (peer, stream) = UnixStream::pair().unwrap();
+            subscribe(
+                stream,
+                request_id,
+                vec![EventTopic::GuiToggle],
+                &subscribers,
+            )
+            .unwrap();
+            let mut ack = String::new();
+            BufReader::new(&peer).read_line(&mut ack).unwrap();
+            assert_eq!(ack.contains("\"ok\":true"), index < MAX_SUBSCRIBERS);
+            peers.push(peer);
+        }
+        assert_eq!(subscribers.lock().unwrap().len(), MAX_SUBSCRIBERS);
+
+        peers[0].set_nonblocking(true).unwrap();
+        broadcast(&subscribers, event(DaemonEventKind::StateChanged));
+        let mut byte = [0_u8; 1];
+        assert!((&peers[0]).read(&mut byte).is_err(), "topic not subscribed");
+        broadcast(&subscribers, event(DaemonEventKind::GuiToggle));
+        assert!((&peers[0]).read(&mut byte).is_ok());
+
+        peers.truncate(1);
+        broadcast(&subscribers, event(DaemonEventKind::GuiToggle));
+        assert_eq!(subscribers.lock().unwrap().len(), 1);
     }
 
     #[test]

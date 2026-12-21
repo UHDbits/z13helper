@@ -11,7 +11,7 @@ use z13helper_core::error::ErrorCode;
 use z13helper_core::protocol::{ClientId, Command, RequestId, RequestOutcome, WireResponse};
 
 use crate::backend::Backend;
-use crate::protocol::{Effect, execute};
+use crate::protocol::{changes_state, execute};
 
 /// The queue is deliberately small. Two slots are reserved for lifecycle
 /// barriers so a request flood cannot prevent suspend or shutdown admission.
@@ -182,7 +182,6 @@ enum Operation {
     Command {
         key: OutcomeKey,
         command: Box<Command>,
-        effects: Vec<Effect>,
         peer: UnixStream,
         deadline: Instant,
         reply: SyncSender<WireResponse>,
@@ -205,13 +204,11 @@ pub enum ExecutorEvent {
 }
 
 impl EventQueue {
-    fn publish_effects(&mut self, effects: &[Effect]) {
-        if effects.contains(&Effect::StateChanged) {
-            // StateChanged is a snapshot invalidation, so coalescing is both
-            // bounded and truthful; the next GetState reads the latest cache.
-            self.state_changed = true;
-            crate::wake::notify();
-        }
+    /// StateChanged is a snapshot invalidation, so coalescing is both bounded
+    /// and truthful; the next GetState reads the latest state.
+    fn publish_state_changed(&mut self) {
+        self.state_changed = true;
+        crate::wake::notify();
     }
 
     fn publish_lifecycle(&mut self, event: ExecutorEvent) {
@@ -395,7 +392,6 @@ impl BackendExecutor {
         &self,
         key: OutcomeKey,
         command: Command,
-        effects: Vec<Effect>,
         peer: UnixStream,
         deadline: Instant,
     ) -> Result<CommandSubmission, AdmissionError> {
@@ -406,7 +402,6 @@ impl BackendExecutor {
         let result = self.submit(Operation::Command {
             key,
             command: Box::new(command),
-            effects,
             peer,
             deadline,
             reply,
@@ -423,18 +418,6 @@ impl BackendExecutor {
         correlation: RequestId,
     ) -> Option<WireResponse> {
         self.outcomes.lookup(target, correlation)
-    }
-
-    /// Reserve an immediate pump-owned mutation before applying its effect.
-    /// Completion is published separately so a duplicate can never observe a
-    /// terminal outcome before the in-memory effect is committed.
-    pub fn begin_immediate(&self, key: OutcomeKey) -> Option<WireResponse> {
-        self.outcomes.register(key)
-    }
-
-    pub fn complete_immediate(&self, key: OutcomeKey, response: WireResponse) {
-        self.outcomes
-            .set_terminal(key, RequestOutcome::Completed, response);
     }
 
     pub fn try_hotplug(&self) -> Result<(), AdmissionError> {
@@ -534,7 +517,6 @@ fn run_owner(
             Operation::Command {
                 key,
                 command,
-                effects,
                 peer,
                 deadline,
                 reply,
@@ -571,10 +553,11 @@ fn run_owner(
                 {
                     observe(backend, &events, &mut observed_at);
                 }
+                let changes_state = changes_state(&command);
                 let response = execute(backend, request_id, *command);
-                complete_command(&events, &outcomes, key, &effects, &response);
-                // A response receiver may be gone. Effects were committed
-                // above and remain independent of this socket write.
+                complete_command(&events, &outcomes, key, changes_state, &response);
+                // The receiver may be gone; the change was published above
+                // and does not depend on this reply.
                 let _ = reply.send(response);
             }
             Operation::Hotplug => backend.restore_hotplugged_lighting(),
@@ -621,10 +604,7 @@ fn run_owner(
 fn observe(backend: &mut Backend, events: &Mutex<EventQueue>, observed_at: &mut Option<Instant>) {
     *observed_at = Some(Instant::now());
     if backend.observe() {
-        events
-            .lock()
-            .unwrap()
-            .publish_effects(&[Effect::StateChanged]);
+        events.lock().unwrap().publish_state_changed();
     }
 }
 
@@ -632,12 +612,14 @@ fn complete_command(
     events: &Mutex<EventQueue>,
     outcomes: &OutcomeStore,
     key: OutcomeKey,
-    effects: &[Effect],
+    changes_state: bool,
     response: &WireResponse,
 ) {
     // Published even on failure: a failed Apply can still roll back hardware
     // and record degraded state that subscribers must re-read.
-    events.lock().unwrap().publish_effects(effects);
+    if changes_state {
+        events.lock().unwrap().publish_state_changed();
+    }
     outcomes.set_terminal(key, RequestOutcome::Completed, response.clone());
 }
 
@@ -729,7 +711,7 @@ mod tests {
         let key = OutcomeKey::new(ClientId::new(1).unwrap(), request_id);
         outcomes.register(key);
         let response = WireResponse::failure(Some(request_id), ErrorCode::Rejected, "apply failed");
-        complete_command(&events, &outcomes, key, &[Effect::StateChanged], &response);
+        complete_command(&events, &outcomes, key, true, &response);
         assert_eq!(
             events.lock().unwrap().drain(),
             vec![ExecutorEvent::StateChanged]
@@ -741,10 +723,10 @@ mod tests {
     }
 
     #[test]
-    fn effect_queue_coalesces_state_invalidations_but_keeps_barriers() {
+    fn event_queue_coalesces_state_invalidations_but_keeps_barriers() {
         let mut queue = EventQueue::default();
-        queue.publish_effects(&[Effect::StateChanged]);
-        queue.publish_effects(&[Effect::StateChanged]);
+        queue.publish_state_changed();
+        queue.publish_state_changed();
         queue.publish_lifecycle(ExecutorEvent::Suspended);
         assert_eq!(
             queue.drain(),

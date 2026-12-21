@@ -1,22 +1,10 @@
 use z13helper_core::error::{DaemonError, ErrorCode};
 use z13helper_core::protocol::{
-    ClientId, Command, DaemonState, EventTopic, PROTOCOL_VERSION, RequestId, WireCapabilities,
-    WireRequest, WireResponse, WireStatus,
+    Command, DaemonState, EventTopic, PROTOCOL_VERSION, RequestId, WireCapabilities, WireRequest,
+    WireResponse, WireStatus,
 };
 
 pub const MAX_SUBSCRIPTION_EVENTS: usize = 4;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Effect {
-    StateChanged,
-    ControllerCapture(bool),
-}
-
-pub struct Reply {
-    pub client_id: Option<ClientId>,
-    pub response: WireResponse,
-    pub effects: Vec<Effect>,
-}
 
 /// Convert the persisted schema-v1 snapshot into the strict protocol-v3
 /// status DTO. Historical flattened fields and the inferred
@@ -70,83 +58,8 @@ pub fn wire_status(state: &DaemonState) -> WireStatus {
     }
 }
 
-pub enum Dispatch {
-    Reply(Box<Reply>),
-    Subscribe {
-        client_id: ClientId,
-        request_id: RequestId,
-        events: Vec<EventTopic>,
-    },
-    OutcomeQuery {
-        request_id: RequestId,
-        target_client_id: ClientId,
-        target: RequestId,
-    },
-    Command {
-        client_id: ClientId,
-        request_id: RequestId,
-        command: Box<Command>,
-        effects: Vec<Effect>,
-    },
-}
-
-pub fn parse_line(line: &str) -> Dispatch {
-    let request = match parse_request(line) {
-        Ok(request) => request,
-        Err(response) => {
-            return Dispatch::Reply(Box::new(Reply {
-                client_id: None,
-                response: *response,
-                effects: vec![],
-            }));
-        }
-    };
-    if let Command::Subscribe { events } = &request.command {
-        return match validate_subscription_events(events) {
-            Ok(topics) => Dispatch::Subscribe {
-                client_id: request.client_id,
-                request_id: request.request_id,
-                events: topics,
-            },
-            Err(message) => Dispatch::Reply(Box::new(Reply {
-                client_id: Some(request.client_id),
-                response: WireResponse::failure(
-                    Some(request.request_id),
-                    ErrorCode::Rejected,
-                    message,
-                ),
-                effects: vec![],
-            })),
-        };
-    }
-    if let Command::GetOutcome {
-        target_client_id,
-        target_request_id: target,
-    } = request.command
-    {
-        return Dispatch::OutcomeQuery {
-            request_id: request.request_id,
-            target_client_id,
-            target,
-        };
-    }
-    if matches!(request.command, Command::SetControllerCapture { .. }) {
-        return Dispatch::Reply(Box::new(Reply {
-            client_id: Some(request.client_id),
-            response: WireResponse::success(request.request_id),
-            effects: command_effects(&request.command),
-        }));
-    }
-    let request_id = request.request_id;
-    Dispatch::Command {
-        client_id: request.client_id,
-        request_id,
-        effects: command_effects(&request.command),
-        command: Box::new(request.command),
-    }
-}
-
-fn parse_request(line: &str) -> Result<WireRequest, Box<WireResponse>> {
+/// Decode one request, or the failure to answer a malformed one with.
+pub fn parse_request(line: &str) -> Result<WireRequest, Box<WireResponse>> {
     let protocol_error = |error: serde_json::Error| {
         Box::new(WireResponse::failure(
             None,
@@ -172,7 +85,7 @@ fn parse_request(line: &str) -> Result<WireRequest, Box<WireResponse>> {
     serde_json::from_value(value).map_err(protocol_error)
 }
 
-fn validate_subscription_events(events: &[EventTopic]) -> Result<Vec<EventTopic>, String> {
+pub fn validate_subscription(events: &[EventTopic]) -> Result<(), String> {
     if events.is_empty() {
         return Err("at least one subscription event is required".into());
     }
@@ -181,24 +94,25 @@ fn validate_subscription_events(events: &[EventTopic]) -> Result<Vec<EventTopic>
             "at most {MAX_SUBSCRIPTION_EVENTS} subscription events are allowed"
         ));
     }
-    Ok(events.to_vec())
+    Ok(())
 }
 
-fn command_effects(command: &Command) -> Vec<Effect> {
+/// Whether running `command`, even unsuccessfully, may change `GetState`.
+pub fn changes_state(command: &Command) -> bool {
     match command {
         Command::GetState
         | Command::Probe
         | Command::GetFactoryFanCurves { .. }
         | Command::Subscribe { .. }
-        | Command::GetOutcome { .. } => vec![],
+        | Command::GetOutcome { .. }
+        | Command::SetControllerCapture { .. } => false,
         Command::Apply { .. }
         | Command::ApplyUndervoltOnce { .. }
         | Command::SetBatteryLimit { .. }
         | Command::SetBatteryOneTimeCharge { .. }
         | Command::SetPanelOverdrive { .. }
         | Command::SetLighting { .. }
-        | Command::ReleaseFans => vec![Effect::StateChanged],
-        Command::SetControllerCapture { enabled } => vec![Effect::ControllerCapture(*enabled)],
+        | Command::ReleaseFans => true,
     }
 }
 
@@ -234,7 +148,7 @@ fn run_command(
         Command::SetPanelOverdrive { enabled } => backend.set_panel_overdrive(enabled)?,
         Command::SetLighting { device, state } => backend.set_lighting(device, state)?,
         Command::ReleaseFans => backend.release_fans()?,
-        // parse_line answers these on the socket thread; never panic the owner.
+        // Client threads answer these; never panic the owner.
         Command::SetControllerCapture { .. }
         | Command::GetOutcome { .. }
         | Command::Subscribe { .. } => {
@@ -327,20 +241,11 @@ mod tests {
     }
 
     #[test]
-    fn subscription_events_are_known_and_bounded() {
-        assert!(validate_subscription_events(&[]).is_err());
-        assert_eq!(
-            validate_subscription_events(&[EventTopic::StateChanged]).unwrap(),
-            vec![EventTopic::StateChanged]
-        );
-        assert!(
-            validate_subscription_events(
-                &(0..=MAX_SUBSCRIPTION_EVENTS)
-                    .map(|_| EventTopic::StateChanged)
-                    .collect::<Vec<_>>()
-            )
-            .is_err()
-        );
+    fn subscription_events_are_bounded() {
+        assert!(validate_subscription(&[]).is_err());
+        assert!(validate_subscription(&[EventTopic::StateChanged]).is_ok());
+        let too_many = [EventTopic::StateChanged; MAX_SUBSCRIPTION_EVENTS + 1];
+        assert!(validate_subscription(&too_many).is_err());
     }
 
     #[test]
@@ -352,18 +257,16 @@ mod tests {
     }
 
     #[test]
-    fn malformed_unknown_and_v2_frames_are_rejected_without_dispatch() {
+    fn malformed_unknown_and_v2_frames_are_rejected() {
         for line in [
             "not-json",
             r#"{"version":3,"client_id":"00000000000000000000000000000001","request_id":1,"cmd":"get-state","future":true}"#,
             r#"{"version":3,"client_id":"00000000000000000000000000000001","request_id":1,"cmd":"future-command"}"#,
             r#"{"version":2,"client_id":"00000000000000000000000000000001","request_id":1,"cmd":"get-state"}"#,
         ] {
-            let Dispatch::Reply(reply) = parse_line(line) else {
-                panic!("malformed frame was dispatched");
-            };
-            assert!(!reply.response.ok);
-            assert_eq!(reply.response.error.unwrap().code, ErrorCode::Protocol);
+            let response = parse_request(line).unwrap_err();
+            assert!(!response.ok);
+            assert_eq!(response.error.unwrap().code, ErrorCode::Protocol);
         }
     }
 
@@ -373,11 +276,9 @@ mod tests {
             r#"{"version":2,"request_id":5,"cmd":"get-state"}"#,
             r#"{"version":4,"client_id":"00000000000000000000000000000001","request_id":5,"cmd":"future-command","future":1}"#,
         ] {
-            let Dispatch::Reply(reply) = parse_line(line) else {
-                panic!("version-mismatched frame was dispatched");
-            };
-            assert_eq!(reply.response.request_id, RequestId::new(5));
-            let error = reply.response.error.unwrap();
+            let response = parse_request(line).unwrap_err();
+            assert_eq!(response.request_id, RequestId::new(5));
+            let error = response.error.unwrap();
             assert_eq!(error.code, ErrorCode::Protocol);
             assert!(
                 error.message.contains("unsupported protocol version"),
@@ -388,60 +289,24 @@ mod tests {
     }
 
     #[test]
-    fn every_v3_command_has_an_exhaustive_effect_classification() {
+    fn only_hardware_mutations_change_state() {
         let apply = ApplyRequest::from_profile(&Profile::builtin("balanced", "Balanced"), false);
-        let cases = [
-            (Command::GetState, vec![]),
-            (Command::Probe, vec![]),
-            (
-                Command::GetFactoryFanCurves {
-                    ppd_profiles: vec![],
-                },
-                vec![],
-            ),
-            (
-                Command::Apply { request: apply },
-                vec![Effect::StateChanged],
-            ),
-            (
-                Command::ApplyUndervoltOnce { offset: -20 },
-                vec![Effect::StateChanged],
-            ),
-            (
-                Command::SetBatteryLimit { limit: 80 },
-                vec![Effect::StateChanged],
-            ),
-            (
-                Command::SetBatteryOneTimeCharge { enabled: true },
-                vec![Effect::StateChanged],
-            ),
-            (
-                Command::SetPanelOverdrive { enabled: true },
-                vec![Effect::StateChanged],
-            ),
-            (
-                Command::SetLighting {
-                    device: "keyboard".into(),
-                    state: LightingState::default(),
-                },
-                vec![Effect::StateChanged],
-            ),
-            (Command::ReleaseFans, vec![Effect::StateChanged]),
-            (
-                Command::SetControllerCapture { enabled: true },
-                vec![Effect::ControllerCapture(true)],
-            ),
-            (Command::Subscribe { events: vec![] }, vec![]),
-            (
-                Command::GetOutcome {
-                    target_client_id: ClientId::new(1).unwrap(),
-                    target_request_id: RequestId::new(7).unwrap(),
-                },
-                vec![],
-            ),
-        ];
-        for (command, expected) in cases {
-            assert_eq!(command_effects(&command), expected);
+        for command in [
+            Command::Apply { request: apply },
+            Command::ApplyUndervoltOnce { offset: -20 },
+            Command::SetLighting {
+                device: "keyboard".into(),
+                state: LightingState::default(),
+            },
+            Command::ReleaseFans,
+        ] {
+            assert!(changes_state(&command), "{command:?}");
+        }
+        for command in [
+            Command::GetState,
+            Command::SetControllerCapture { enabled: true },
+        ] {
+            assert!(!changes_state(&command), "{command:?}");
         }
     }
 }

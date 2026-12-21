@@ -26,10 +26,10 @@ pub fn start(state: &Rc<AppState>, power: Rc<RefCell<PowerDebouncer>>) {
                 DaemonEventKind::ControllerAction,
                 DaemonEventKind::PowerSourceChanged,
             ]) {
-                Ok((events, _cancel)) => {
+                Ok(events) => {
                     backoff = Duration::from_millis(250);
                     last_error = None;
-                    while let Ok(event) = events.recv() {
+                    for event in events {
                         let _ = tx.force_send(event);
                     }
                 }
@@ -48,11 +48,13 @@ pub fn start(state: &Rc<AppState>, power: Rc<RefCell<PowerDebouncer>>) {
     });
     let state = state.clone();
     glib::MainContext::default().spawn_local(async move {
-        let mut last_toggle = Instant::now() - Duration::from_secs(1);
+        let mut last_toggle = None::<Instant>;
         while let Ok(event) = rx.recv().await {
             match event.kind {
-                DaemonEventKind::GuiToggle if last_toggle.elapsed() >= TOGGLE_DEBOUNCE => {
-                    last_toggle = Instant::now();
+                DaemonEventKind::GuiToggle
+                    if last_toggle.is_none_or(|last| last.elapsed() >= TOGGLE_DEBOUNCE) =>
+                {
+                    last_toggle = Some(Instant::now());
                     state.toggle_window();
                 }
                 DaemonEventKind::ControllerAction => {
