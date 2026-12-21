@@ -11,7 +11,7 @@ use z13helper_core::error::ErrorCode;
 use z13helper_core::protocol::{ClientId, Command, RequestId, RequestOutcome, WireResponse};
 
 use crate::backend::Backend;
-use crate::protocol::{Effect, execute, failure};
+use crate::protocol::{Effect, execute};
 
 /// The queue is deliberately small. Two slots are reserved for lifecycle
 /// barriers so a request flood cannot prevent suspend or shutdown admission.
@@ -153,47 +153,22 @@ impl Admission {
     }
 }
 
-#[derive(Clone)]
-pub struct PeerLiveness {
-    stream: Arc<UnixStream>,
-}
-
-impl PeerLiveness {
-    pub fn from_stream(stream: &UnixStream) -> io::Result<Self> {
-        // No set_nonblocking: O_NONBLOCK is shared with the client stream and
-        // would void its write timeout. recv() passes MSG_DONTWAIT instead.
-        let stream = stream.try_clone()?;
-        Ok(Self {
-            stream: Arc::new(stream),
-        })
-    }
-
-    /// A peer is considered alive when the duplicated socket has no EOF or
-    /// terminal error. This is only used before a job starts; after hardware
-    /// work begins, the transaction is never cancelled.
-    pub fn is_alive(&self) -> bool {
-        let mut byte = [0_u8; 1];
-        // SAFETY: the duplicated stream owns this descriptor and `byte` is a
-        // valid one-byte receive buffer.
-        let result = unsafe {
-            libc::recv(
-                self.stream.as_raw_fd(),
-                byte.as_mut_ptr().cast(),
-                byte.len(),
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
-        };
-        if result == 0 {
-            return false;
-        }
-        if result > 0 {
-            return true;
-        }
-        matches!(
-            io::Error::last_os_error().kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+/// Whether the peer is still connected, without blocking or consuming data. A
+/// queued job of a vanished client is dropped; a started one never is.
+pub fn peer_alive(stream: &UnixStream) -> bool {
+    let mut byte = [0_u8; 1];
+    // SAFETY: `stream` owns this descriptor and `byte` is a valid one-byte
+    // receive buffer. MSG_DONTWAIT avoids O_NONBLOCK, which duplicated
+    // descriptors share and which would void the client's write timeout.
+    let result = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            byte.as_mut_ptr().cast(),
+            byte.len(),
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
         )
-    }
+    };
+    result > 0 || (result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock)
 }
 
 #[derive(Clone, Copy)]
@@ -208,7 +183,7 @@ enum Operation {
         key: OutcomeKey,
         command: Box<Command>,
         effects: Vec<Effect>,
-        peer: PeerLiveness,
+        peer: UnixStream,
         deadline: Instant,
         reply: SyncSender<WireResponse>,
     },
@@ -421,7 +396,7 @@ impl BackendExecutor {
         key: OutcomeKey,
         command: Command,
         effects: Vec<Effect>,
-        peer: PeerLiveness,
+        peer: UnixStream,
         deadline: Instant,
     ) -> Result<CommandSubmission, AdmissionError> {
         if let Some(existing) = self.outcomes.register(key) {
@@ -566,8 +541,8 @@ fn run_owner(
             } => {
                 let request_id = key.request_id;
                 let now = Instant::now();
-                if !peer.is_alive() {
-                    let mut response = failure(
+                if !peer_alive(&peer) {
+                    let mut response = WireResponse::failure(
                         Some(request_id),
                         ErrorCode::Rejected,
                         "request disconnected before start",
@@ -577,7 +552,7 @@ fn run_owner(
                     continue;
                 }
                 if now >= deadline {
-                    let mut response = failure(
+                    let mut response = WireResponse::failure(
                         Some(request_id),
                         ErrorCode::Timeout,
                         "request expired before start",
@@ -719,23 +694,11 @@ mod tests {
     }
 
     #[test]
-    fn peer_liveness_detects_disconnect() {
+    fn closed_peer_is_detected_without_blocking() {
         let (peer, stream) = UnixStream::pair().unwrap();
-        let live = PeerLiveness::from_stream(&stream).unwrap();
-        assert!(live.is_alive());
+        assert!(peer_alive(&stream));
         drop(peer);
-        assert!(!live.is_alive());
-    }
-
-    #[test]
-    fn peer_liveness_keeps_client_stream_blocking() {
-        // O_NONBLOCK is shared by duplicated descriptors; setting it would
-        // disable the client's write timeout.
-        let (_peer, stream) = UnixStream::pair().unwrap();
-        let _live = PeerLiveness::from_stream(&stream).unwrap();
-        // SAFETY: F_GETFL only reads flags of a descriptor `stream` owns.
-        let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
-        assert_eq!(flags & libc::O_NONBLOCK, 0);
+        assert!(!peer_alive(&stream));
     }
 
     #[test]
@@ -765,7 +728,7 @@ mod tests {
         let request_id = RequestId::new(7).unwrap();
         let key = OutcomeKey::new(ClientId::new(1).unwrap(), request_id);
         outcomes.register(key);
-        let response = failure(Some(request_id), ErrorCode::Rejected, "apply failed");
+        let response = WireResponse::failure(Some(request_id), ErrorCode::Rejected, "apply failed");
         complete_command(&events, &outcomes, key, &[Effect::StateChanged], &response);
         assert_eq!(
             events.lock().unwrap().drain(),
@@ -856,7 +819,7 @@ mod tests {
         let request_id = RequestId::new(42).unwrap();
         let key = OutcomeKey::new(ClientId::new(1).unwrap(), request_id);
         assert!(store.register(key).is_none());
-        let mut response = failure(
+        let mut response = WireResponse::failure(
             Some(request_id),
             ErrorCode::Timeout,
             "request expired before start",

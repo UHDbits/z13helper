@@ -1,7 +1,7 @@
-use z13helper_core::error::{DaemonError, ErrorCode, WireError};
+use z13helper_core::error::{DaemonError, ErrorCode};
 use z13helper_core::protocol::{
-    ClientId, Command, DaemonState, EventTopic, PROTOCOL_VERSION, RequestId, RequestOutcome,
-    WireCapabilities, WireRequest, WireResponse, WireStatus,
+    ClientId, Command, DaemonState, EventTopic, PROTOCOL_VERSION, RequestId, WireCapabilities,
+    WireRequest, WireResponse, WireStatus,
 };
 
 pub const MAX_SUBSCRIPTION_EVENTS: usize = 4;
@@ -110,7 +110,11 @@ pub fn parse_line(line: &str) -> Dispatch {
             },
             Err(message) => Dispatch::Reply(Box::new(Reply {
                 client_id: Some(request.client_id),
-                response: failure(Some(request.request_id), ErrorCode::Rejected, message),
+                response: WireResponse::failure(
+                    Some(request.request_id),
+                    ErrorCode::Rejected,
+                    message,
+                ),
                 effects: vec![],
             })),
         };
@@ -143,8 +147,13 @@ pub fn parse_line(line: &str) -> Dispatch {
 }
 
 fn parse_request(line: &str) -> Result<WireRequest, Box<WireResponse>> {
-    let protocol_error =
-        |error: serde_json::Error| Box::new(failure(None, ErrorCode::Protocol, error.to_string()));
+    let protocol_error = |error: serde_json::Error| {
+        Box::new(WireResponse::failure(
+            None,
+            ErrorCode::Protocol,
+            error.to_string(),
+        ))
+    };
     let value: serde_json::Value = serde_json::from_str(line).map_err(protocol_error)?;
     // Check the version before the strict v3 envelope so other versions get
     // the version error rather than a field error for their own layout.
@@ -154,7 +163,7 @@ fn parse_request(line: &str) -> Result<WireRequest, Box<WireResponse>> {
         let request_id = value
             .get("request_id")
             .and_then(|id| serde_json::from_value(id.clone()).ok());
-        return Err(Box::new(failure(
+        return Err(Box::new(WireResponse::failure(
             request_id,
             ErrorCode::Protocol,
             format!("unsupported protocol version {version}; expected {PROTOCOL_VERSION}"),
@@ -241,32 +250,10 @@ fn run_command(
 // variants are client-side transport states.
 fn from_error(request_id: RequestId, error: DaemonError) -> WireResponse {
     match error {
-        DaemonError::Protocol(message) => failure(Some(request_id), ErrorCode::Protocol, message),
-        other => failure(Some(request_id), ErrorCode::Rejected, other.to_string()),
-    }
-}
-
-pub fn failure(
-    request_id: Option<RequestId>,
-    code: ErrorCode,
-    message: impl Into<String>,
-) -> WireResponse {
-    WireResponse {
-        version: PROTOCOL_VERSION,
-        request_id,
-        outcome: RequestOutcome::Completed,
-        outcome_client_id: None,
-        outcome_request_id: None,
-        ok: false,
-        state: None,
-        apply: None,
-        probe: None,
-        factory_fan_curves: None,
-        event: None,
-        error: Some(WireError {
-            code,
-            message: message.into(),
-        }),
+        DaemonError::Protocol(message) => {
+            WireResponse::failure(Some(request_id), ErrorCode::Protocol, message)
+        }
+        other => WireResponse::failure(Some(request_id), ErrorCode::Rejected, other.to_string()),
     }
 }
 
@@ -358,7 +345,7 @@ mod tests {
 
     #[test]
     fn malformed_request_returns_protocol_error() {
-        let response = failure(None, ErrorCode::Protocol, "bad request");
+        let response = WireResponse::failure(None, ErrorCode::Protocol, "bad request");
         let json = serde_json::to_value(response).unwrap();
         assert_eq!(json["ok"], false);
         assert_eq!(json["error"]["code"], "protocol");

@@ -14,17 +14,17 @@ use anyhow::{Context, Result, bail};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use z13helper_core::error::ErrorCode;
 use z13helper_core::protocol::{
-    ControllerAction, DaemonEvent, DaemonEventKind, EventTopic, MAX_FRAME_BYTES, PROTOCOL_VERSION,
-    RequestOutcome, WireResponse,
+    DaemonEvent, DaemonEventKind, EventTopic, MAX_FRAME_BYTES, PROTOCOL_VERSION, RequestOutcome,
+    WireResponse,
 };
 use z13helperd::ec::{EcMailbox, LinuxPortIo};
 use z13helperd::executor::{
-    BackendExecutor, CommandSubmission, ExecutorEvent, OutcomeKey, PeerLiveness,
-    REQUEST_QUEUE_DEADLINE,
+    BackendExecutor, CommandSubmission, ExecutorEvent, OutcomeKey, REQUEST_QUEUE_DEADLINE,
+    peer_alive,
 };
 use z13helperd::hotplug::HidrawWatch;
 use z13helperd::input::{ControllerCapture, spawn_button_watcher};
-use z13helperd::protocol::{Dispatch, Effect, Reply, failure, parse_line};
+use z13helperd::protocol::{Dispatch, Effect, Reply, parse_line};
 use z13helperd::resume::{SleepEvent, spawn_resume_watcher};
 use z13helperd::service::{Controller, MODEL};
 use z13helperd::wake;
@@ -49,7 +49,14 @@ const HOTPLUG_SETTLE: Duration = Duration::from_secs(1);
 struct Subscriber {
     events: Vec<EventTopic>,
     stream: UnixStream,
-    _slot: ClientSlot,
+}
+
+/// State the pump shares with client threads.
+struct Shared {
+    executor: BackendExecutor,
+    capture: ControllerCapture,
+    lifecycle: Mutex<Lifecycle>,
+    subscribers: Mutex<Vec<Subscriber>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,14 +199,7 @@ fn read_request_frame(reader: &mut impl BufRead) -> Result<Option<String>> {
     Ok(Some(line))
 }
 
-fn handle_client(
-    mut stream: UnixStream,
-    executor: Arc<BackendExecutor>,
-    subscribers: Arc<Mutex<Vec<Subscriber>>>,
-    subscriber_count: Arc<AtomicUsize>,
-    capture: Arc<ControllerCapture>,
-    lifecycle: Arc<Mutex<Lifecycle>>,
-) -> Result<()> {
+fn handle_client(mut stream: UnixStream, shared: &Shared) -> Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(DeadlineReader {
         stream: &stream,
@@ -209,7 +209,7 @@ fn handle_client(
         return Ok(());
     };
     let dispatch = parse_line(line.trim_end());
-    if !lifecycle_is_active(&lifecycle) {
+    if !lifecycle_is_active(&shared.lifecycle) {
         let request_id = match &dispatch {
             Dispatch::Reply(reply) => reply.response.request_id,
             Dispatch::Subscribe { request_id, .. }
@@ -218,7 +218,7 @@ fn handle_client(
         };
         write_response(
             &mut stream,
-            &failure(
+            &WireResponse::failure(
                 request_id,
                 ErrorCode::Rejected,
                 "daemon is suspended or shutting down",
@@ -238,12 +238,12 @@ fn handle_client(
                 && let Some(request_id) = response.request_id
             {
                 let key = OutcomeKey::new(client_id, request_id);
-                if let Some(existing) = executor.begin_immediate(key) {
+                if let Some(existing) = shared.executor.begin_immediate(key) {
                     write_response(&mut stream, &existing)?;
                     return Ok(());
                 }
-                commit_effects(&effects, &subscribers, &capture);
-                executor.complete_immediate(key, response.clone());
+                commit_effects(&effects, shared);
+                shared.executor.complete_immediate(key, response.clone());
             }
             write_response(&mut stream, &response)?;
         }
@@ -252,37 +252,32 @@ fn handle_client(
             request_id,
             events,
         } => {
-            if !reserve_slot(&subscriber_count, MAX_SUBSCRIBERS) {
-                write_response(
-                    &mut stream,
-                    &failure(
-                        Some(request_id),
-                        ErrorCode::Rejected,
-                        "too many active subscriptions",
-                    ),
-                )?;
+            // Acknowledge under the lock: no event is lost before registration.
+            // The ack is this socket's first write, so it cannot block.
+            let mut subscribers = shared.subscribers.lock().unwrap();
+            if subscribers.len() >= MAX_SUBSCRIBERS {
+                let response = WireResponse::failure(
+                    Some(request_id),
+                    ErrorCode::Rejected,
+                    "too many active subscriptions",
+                );
+                write_response(&mut stream, &response)?;
                 return Ok(());
             }
-            // Released on every early return below, or when the subscriber drops.
-            let slot = ClientSlot(subscriber_count);
             write_response(&mut stream, &WireResponse::success(request_id))?;
-            stream.set_read_timeout(None)?;
             stream.set_nonblocking(true)?;
-            subscribers.lock().unwrap().push(Subscriber {
-                events,
-                stream,
-                _slot: slot,
-            });
+            subscribers.push(Subscriber { events, stream });
         }
         Dispatch::OutcomeQuery {
             request_id,
             target_client_id,
             target,
         } => {
-            let response = executor
+            let response = shared
+                .executor
                 .lookup_outcome(OutcomeKey::new(target_client_id, target), request_id)
                 .unwrap_or_else(|| {
-                    failure(
+                    WireResponse::failure(
                         Some(request_id),
                         ErrorCode::Rejected,
                         "request outcome is unknown or has expired from the bounded cache",
@@ -296,9 +291,8 @@ fn handle_client(
             command,
             effects,
         } => {
-            let peer = PeerLiveness::from_stream(&stream)
-                .map_err(|error| anyhow::anyhow!("duplicate client stream: {error}"))?;
-            let submission = match executor.submit_command(
+            let peer = stream.try_clone().context("duplicate client stream")?;
+            let submission = match shared.executor.submit_command(
                 OutcomeKey::new(client_id, request_id),
                 *command,
                 effects,
@@ -309,7 +303,11 @@ fn handle_client(
                 Err(error) => {
                     write_response(
                         &mut stream,
-                        &failure(Some(request_id), ErrorCode::Rejected, error.message()),
+                        &WireResponse::failure(
+                            Some(request_id),
+                            ErrorCode::Rejected,
+                            error.message(),
+                        ),
                     )?;
                     return Ok(());
                 }
@@ -361,17 +359,13 @@ fn handle_client(
     Ok(())
 }
 
-fn commit_effects(
-    effects: &[Effect],
-    subscribers: &Arc<Mutex<Vec<Subscriber>>>,
-    capture: &ControllerCapture,
-) {
+fn commit_effects(effects: &[Effect], shared: &Shared) {
     for effect in effects {
         match *effect {
             Effect::StateChanged => {
-                broadcast(subscribers, DaemonEventKind::StateChanged, None, None);
+                broadcast(&shared.subscribers, event(DaemonEventKind::StateChanged));
             }
-            Effect::ControllerCapture(enabled) => capture.request(enabled),
+            Effect::ControllerCapture(enabled) => shared.capture.request(enabled),
         }
     }
 }
@@ -384,55 +378,10 @@ fn reserve_slot(count: &AtomicUsize, limit: usize) -> bool {
         .is_ok()
 }
 
-fn subscriber_alive(stream: &UnixStream) -> bool {
-    let mut byte = [0_u8; 1];
-    // SAFETY: the stream owns this descriptor and `byte` is valid for one byte.
-    match unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            byte.as_mut_ptr().cast(),
-            byte.len(),
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
-        )
-    } {
-        0 => false,
-        result if result > 0 => true,
-        _ => std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock,
-    }
-}
-
-fn prune_subscribers(subscribers: &Arc<Mutex<Vec<Subscriber>>>) {
-    subscribers
-        .lock()
-        .unwrap()
-        .retain(|subscriber| subscriber_alive(&subscriber.stream));
-}
-
-fn broadcast(
-    subscribers: &Arc<Mutex<Vec<Subscriber>>>,
-    kind: EventTopic,
-    action: Option<ControllerAction>,
-    on_battery: Option<bool>,
-) {
-    let response = WireResponse {
-        version: PROTOCOL_VERSION,
-        request_id: None,
-        outcome: RequestOutcome::Completed,
-        outcome_client_id: None,
-        outcome_request_id: None,
-        ok: true,
-        state: None,
-        apply: None,
-        probe: None,
-        factory_fan_curves: None,
-        event: Some(DaemonEvent {
-            kind,
-            action,
-            on_battery,
-        }),
-        error: None,
-    };
-    let body = match encode_frame(&response) {
+/// Send `event` to its subscribers, dropping the ones that cannot take it.
+fn broadcast(subscribers: &Mutex<Vec<Subscriber>>, event: DaemonEvent) {
+    let kind = event.kind;
+    let body = match encode_frame(&WireResponse::event(event)) {
         Ok(body) => body,
         Err(error) => {
             tracing::error!(%error, "event response exceeds protocol frame limit");
@@ -440,14 +389,20 @@ fn broadcast(
         }
     };
     subscribers.lock().unwrap().retain_mut(|subscriber| {
-        if !subscriber.events.contains(&kind) {
-            return true;
-        }
-        match subscriber.stream.write(&body) {
-            Ok(written) => written == body.len(),
-            Err(_) => false,
-        }
+        !subscriber.events.contains(&kind)
+            || subscriber
+                .stream
+                .write(&body)
+                .is_ok_and(|written| written == body.len())
     });
+}
+
+fn event(kind: DaemonEventKind) -> DaemonEvent {
+    DaemonEvent {
+        kind,
+        action: None,
+        on_battery: None,
+    }
 }
 
 struct ClientSlot(Arc<AtomicUsize>);
@@ -458,11 +413,11 @@ impl Drop for ClientSlot {
     }
 }
 
-fn lifecycle_is_active(lifecycle: &Arc<Mutex<Lifecycle>>) -> bool {
+fn lifecycle_is_active(lifecycle: &Mutex<Lifecycle>) -> bool {
     *lifecycle.lock().unwrap() == Lifecycle::Active
 }
 
-fn reconcile_failed_suspend(lifecycle: &Arc<Mutex<Lifecycle>>) {
+fn reconcile_failed_suspend(lifecycle: &Mutex<Lifecycle>) {
     let mut lifecycle = lifecycle.lock().unwrap();
     if *lifecycle == Lifecycle::Suspended {
         *lifecycle = Lifecycle::Active;
@@ -524,12 +479,15 @@ fn main() -> Result<()> {
     let hidraw_watch = HidrawWatch::new(Path::new("/dev"))
         .inspect_err(|error| tracing::warn!(%error, "re-attached keyboards will not be relit"))
         .ok();
-    let executor = Arc::new(BackendExecutor::start().map_err(anyhow::Error::msg)?);
-    let subscribers = Arc::new(Mutex::new(Vec::new()));
-    let subscriber_count = Arc::new(AtomicUsize::new(0));
+    let (controller_tx, controller_rx) = mpsc::sync_channel(CONTROLLER_ACTION_CAPACITY);
+    let shared = Arc::new(Shared {
+        capture: ControllerCapture::start(controller_tx)?,
+        executor: BackendExecutor::start().map_err(anyhow::Error::msg)?,
+        lifecycle: Mutex::new(Lifecycle::Active),
+        subscribers: Mutex::new(Vec::new()),
+    });
     let active_clients = Arc::new(AtomicUsize::new(0));
     let terminate = Arc::new(AtomicBool::new(false));
-    let lifecycle = Arc::new(Mutex::new(Lifecycle::Active));
     let (wake_reader, signal_waker) = wake::install()?;
     for signal in [SIGINT, SIGTERM, SIGHUP] {
         signal_hook::flag::register(signal, Arc::clone(&terminate))?;
@@ -538,8 +496,6 @@ fn main() -> Result<()> {
 
     let (event_tx, event_rx) = mpsc::sync_channel(BUTTON_EVENT_CAPACITY);
     spawn_button_watcher(event_tx);
-    let (controller_tx, controller_rx) = mpsc::sync_channel(CONTROLLER_ACTION_CAPACITY);
-    let capture = Arc::new(ControllerCapture::start(controller_tx)?);
     let (sleep_tx, sleep_rx) = mpsc::sync_channel(SLEEP_EVENT_CAPACITY);
     spawn_resume_watcher(sleep_tx);
     let mut relight_at = None::<Instant>;
@@ -558,29 +514,22 @@ fn main() -> Result<()> {
                         tracing::warn!("active client limit reached; rejecting connection");
                         let _ = write_response(
                             &mut stream,
-                            &failure(None, ErrorCode::Rejected, "too many active clients"),
+                            &WireResponse::failure(
+                                None,
+                                ErrorCode::Rejected,
+                                "too many active clients",
+                            ),
                         );
                         continue;
                     }
                     // Moves into the handler; a failed spawn drops it with the closure.
                     let slot = ClientSlot(Arc::clone(&active_clients));
-                    let executor = Arc::clone(&executor);
-                    let subscribers = Arc::clone(&subscribers);
-                    let subscriber_count = Arc::clone(&subscriber_count);
-                    let capture = Arc::clone(&capture);
-                    let lifecycle = Arc::clone(&lifecycle);
+                    let shared = Arc::clone(&shared);
                     let spawn = thread::Builder::new()
                         .name("z13helper-client".into())
                         .spawn(move || {
                             let _slot = slot;
-                            if let Err(error) = handle_client(
-                                stream,
-                                executor,
-                                subscribers,
-                                subscriber_count,
-                                capture,
-                                lifecycle,
-                            ) {
+                            if let Err(error) = handle_client(stream, &shared) {
                                 tracing::warn!(%error, "client request failed");
                             }
                         });
@@ -595,73 +544,79 @@ fn main() -> Result<()> {
                 }
             }
         }
-        prune_subscribers(&subscribers);
+        shared
+            .subscribers
+            .lock()
+            .unwrap()
+            .retain(|subscriber| peer_alive(&subscriber.stream));
         let now = Instant::now();
         if hidraw_watch.as_ref().is_some_and(HidrawWatch::node_created) {
             relight_at = Some(now + HOTPLUG_SETTLE);
         }
         if relight_at.is_some_and(|due| due <= now) {
             // Refused around suspend; keep trying until the backend takes it.
-            relight_at = executor.try_hotplug().err().map(|_| now + HOTPLUG_SETTLE);
+            relight_at = shared
+                .executor
+                .try_hotplug()
+                .err()
+                .map(|_| now + HOTPLUG_SETTLE);
         }
-        while let Ok(event) = event_rx.try_recv() {
-            broadcast(&subscribers, event, None, None);
+        while let Ok(kind) = event_rx.try_recv() {
+            broadcast(&shared.subscribers, event(kind));
         }
         while let Ok(action) = controller_rx.try_recv() {
-            broadcast(
-                &subscribers,
-                DaemonEventKind::ControllerAction,
-                Some(action),
-                None,
-            );
+            let event = DaemonEvent {
+                action: Some(action),
+                ..event(DaemonEventKind::ControllerAction)
+            };
+            broadcast(&shared.subscribers, event);
         }
         let start_barrier = |barrier| match barrier {
             Barrier::Suspend => {
-                if let Err(error) = executor.begin_suspend() {
+                if let Err(error) = shared.executor.begin_suspend() {
                     tracing::warn!(?error, "could not enqueue suspend barrier");
                     // Admission closes before this call so clients cannot
                     // observe a half-suspended state. If the barrier itself
                     // cannot be admitted, reconcile the external lifecycle
                     // state with the active backend immediately.
-                    reconcile_failed_suspend(&lifecycle);
+                    reconcile_failed_suspend(&shared.lifecycle);
                 }
             }
             Barrier::Resume => {
-                if let Err(error) = executor.begin_resume() {
+                if let Err(error) = shared.executor.begin_resume() {
                     tracing::debug!(?error, "resume waits for in-flight barrier");
                 }
             }
         };
         while let Ok(event) = sleep_rx.try_recv() {
             awake_wanted = event == SleepEvent::Resumed;
-            let Some(barrier) = next_barrier(&lifecycle, awake_wanted, None) else {
+            let Some(barrier) = next_barrier(&shared.lifecycle, awake_wanted, None) else {
                 continue;
             };
             if barrier == Barrier::Suspend {
-                capture.request(false);
+                shared.capture.request(false);
             }
             start_barrier(barrier);
         }
-        for event in executor.drain_events() {
-            let resumed = match event {
+        for finished in shared.executor.drain_events() {
+            let resumed = match finished {
                 ExecutorEvent::StateChanged => {
-                    broadcast(&subscribers, DaemonEventKind::StateChanged, None, None);
+                    broadcast(&shared.subscribers, event(DaemonEventKind::StateChanged));
                     continue;
                 }
                 ExecutorEvent::Suspended => false,
                 ExecutorEvent::Resumed(on_battery) => {
-                    if let Some(on_battery) = on_battery {
-                        broadcast(
-                            &subscribers,
-                            DaemonEventKind::PowerSourceChanged,
-                            None,
-                            Some(on_battery),
-                        );
+                    if on_battery.is_some() {
+                        let event = DaemonEvent {
+                            on_battery,
+                            ..event(DaemonEventKind::PowerSourceChanged)
+                        };
+                        broadcast(&shared.subscribers, event);
                     }
                     true
                 }
             };
-            if let Some(barrier) = next_barrier(&lifecycle, awake_wanted, Some(resumed)) {
+            if let Some(barrier) = next_barrier(&shared.lifecycle, awake_wanted, Some(resumed)) {
                 start_barrier(barrier);
             }
         }
@@ -671,9 +626,9 @@ fn main() -> Result<()> {
         wake::drain(&wake_reader);
     }
 
-    *lifecycle.lock().unwrap() = Lifecycle::ShuttingDown;
-    capture.request(false);
-    executor.shutdown();
+    *shared.lifecycle.lock().unwrap() = Lifecycle::ShuttingDown;
+    shared.capture.request(false);
+    shared.executor.shutdown();
     drop(listener);
     drop(socket_owner);
     Ok(())
@@ -682,18 +637,17 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Barrier, DeadlineReader, Lifecycle, MAX_ACTIVE_CLIENTS, MAX_FRAME_BYTES, MAX_SUBSCRIBERS,
-        SingletonLock, bind_socket, encode_frame, lifecycle_is_active, next_barrier,
-        read_request_frame, reconcile_failed_suspend, reserve_slot, subscriber_alive,
+        Barrier, DeadlineReader, Lifecycle, MAX_ACTIVE_CLIENTS, MAX_FRAME_BYTES, SingletonLock,
+        WireResponse, bind_socket, encode_frame, lifecycle_is_active, next_barrier,
+        read_request_frame, reconcile_failed_suspend, reserve_slot,
     };
     use std::fs;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
-    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
     use z13helper_core::error::ErrorCode;
-    use z13helperd::protocol::failure;
 
     static NEXT_TEST_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -726,11 +680,10 @@ mod tests {
     }
 
     #[test]
-    fn client_and_subscriber_budgets_are_hard_caps() {
-        let clients = AtomicUsize::new(MAX_ACTIVE_CLIENTS);
-        let subscribers = AtomicUsize::new(MAX_SUBSCRIBERS);
+    fn client_budget_is_a_hard_cap() {
+        let clients = AtomicUsize::new(MAX_ACTIVE_CLIENTS - 1);
+        assert!(reserve_slot(&clients, MAX_ACTIVE_CLIENTS));
         assert!(!reserve_slot(&clients, MAX_ACTIVE_CLIENTS));
-        assert!(!reserve_slot(&subscribers, MAX_SUBSCRIBERS));
     }
 
     #[test]
@@ -751,16 +704,16 @@ mod tests {
         let mut unterminated =
             std::io::BufReader::new(std::io::Cursor::new(vec![b'x'; MAX_FRAME_BYTES - 1]));
         assert!(read_request_frame(&mut unterminated).is_err());
-        let response = failure(None, ErrorCode::Rejected, "");
+        let response = WireResponse::failure(None, ErrorCode::Rejected, "");
         let empty_len = serde_json::to_vec(&response).unwrap().len();
-        let exact = failure(
+        let exact = WireResponse::failure(
             None,
             ErrorCode::Rejected,
             "x".repeat(MAX_FRAME_BYTES - 1 - empty_len),
         );
         assert_eq!(encode_frame(&exact).unwrap().len(), MAX_FRAME_BYTES);
 
-        let oversized = failure(
+        let oversized = WireResponse::failure(
             None,
             ErrorCode::Rejected,
             "x".repeat(MAX_FRAME_BYTES - empty_len),
@@ -796,7 +749,7 @@ mod tests {
 
     #[test]
     fn lifecycle_only_allows_hardware_requests_when_active() {
-        let lifecycle = Arc::new(Mutex::new(Lifecycle::Suspended));
+        let lifecycle = Mutex::new(Lifecycle::Suspended);
         assert!(!lifecycle_is_active(&lifecycle));
         *lifecycle.lock().unwrap() = Lifecycle::Active;
         assert!(lifecycle_is_active(&lifecycle));
@@ -806,7 +759,7 @@ mod tests {
 
     #[test]
     fn failed_suspend_admission_reconciles_external_state_to_active() {
-        let lifecycle = Arc::new(Mutex::new(Lifecycle::Suspended));
+        let lifecycle = Mutex::new(Lifecycle::Suspended);
         reconcile_failed_suspend(&lifecycle);
         assert_eq!(*lifecycle.lock().unwrap(), Lifecycle::Active);
     }
@@ -832,15 +785,6 @@ mod tests {
         assert_eq!(next_barrier(&lifecycle, true, None), Some(Barrier::Resume));
         assert_eq!(next_barrier(&lifecycle, true, Some(true)), None);
         assert_eq!(*lifecycle.lock().unwrap(), Lifecycle::Active);
-    }
-
-    #[test]
-    fn closed_idle_subscriber_is_detected_without_blocking() {
-        let (peer, stream) = UnixStream::pair().unwrap();
-        stream.set_nonblocking(true).unwrap();
-        assert!(subscriber_alive(&stream));
-        drop(peer);
-        assert!(!subscriber_alive(&stream));
     }
 
     #[test]

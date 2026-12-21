@@ -5,7 +5,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::curve::Curve;
-use crate::error::WireError;
+use crate::error::{ErrorCode, WireError};
 use crate::profile::{FanControlMode, Profile, stock_ppt};
 
 pub const PROTOCOL_VERSION: u32 = 3;
@@ -799,10 +799,12 @@ pub struct WireResponse {
 }
 
 impl WireResponse {
-    pub fn success(request_id: RequestId) -> Self {
+    /// A completed, successful response that answers no request and carries
+    /// nothing; every other response starts from it.
+    fn empty() -> Self {
         Self {
             version: PROTOCOL_VERSION,
-            request_id: Some(request_id),
+            request_id: None,
             outcome: RequestOutcome::Completed,
             outcome_client_id: None,
             outcome_request_id: None,
@@ -813,6 +815,36 @@ impl WireResponse {
             factory_fan_curves: None,
             event: None,
             error: None,
+        }
+    }
+
+    pub fn success(request_id: RequestId) -> Self {
+        Self {
+            request_id: Some(request_id),
+            ..Self::empty()
+        }
+    }
+
+    pub fn failure(
+        request_id: Option<RequestId>,
+        code: ErrorCode,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            request_id,
+            ok: false,
+            error: Some(WireError {
+                code,
+                message: message.into(),
+            }),
+            ..Self::empty()
+        }
+    }
+
+    pub fn event(event: DaemonEvent) -> Self {
+        Self {
+            event: Some(event),
+            ..Self::empty()
         }
     }
 
