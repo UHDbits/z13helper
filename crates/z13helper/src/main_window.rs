@@ -1083,13 +1083,7 @@ fn install_telemetry(state: &Rc<AppState>, view: MainView) {
     };
     // First sync now, even while hidden; later polls only while visible.
     poll();
-    let state = state.clone();
-    glib::timeout_add_seconds_local(1, move || {
-        if state.main_window_is_visible() {
-            poll();
-        }
-        glib::ControlFlow::Continue
-    });
+    state.set_main_refresh(poll);
 }
 
 fn refresh_active_buttons(buttons: &[(&str, gtk::ToggleButton)], active_id: &str) {

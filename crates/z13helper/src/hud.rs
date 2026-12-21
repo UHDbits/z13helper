@@ -6,9 +6,6 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread::{self, JoinHandle};
 
 use gtk::prelude::*;
 use gtk4 as gtk;
@@ -23,7 +20,7 @@ pub fn show(state: &Rc<AppState>, profile_name: &str, on_battery: bool) {
     if try_popup(state, &message) {
         return;
     }
-    state.notification_owner.submit(&message);
+    notify(state, &message);
 }
 
 fn try_popup(state: &Rc<AppState>, message: &str) -> bool {
@@ -79,252 +76,52 @@ fn try_popup(state: &Rc<AppState>, message: &str) -> bool {
     true
 }
 
-#[derive(Default)]
-struct NotificationMailbox {
-    latest: Mutex<Option<String>>,
-    wake: Mutex<Option<mpsc::SyncSender<()>>>,
-    closed: AtomicBool,
-}
-
-impl NotificationMailbox {
-    fn submit(&self, message: &str) -> bool {
-        if self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        let Ok(mut latest) = self.latest.lock() else {
-            return false;
-        };
-        *latest = Some(message.to_owned());
-        drop(latest);
-        let Ok(wake) = self.wake.lock() else {
-            return false;
-        };
-        let Some(wake) = wake.as_ref() else {
-            return false;
-        };
-        match wake.try_send(()) {
-            Ok(()) | Err(mpsc::TrySendError::Full(())) => true,
-            Err(mpsc::TrySendError::Disconnected(())) => false,
-        }
-    }
-
-    fn take(&self) -> Option<String> {
-        self.latest.lock().ok()?.take()
-    }
-
-    fn close(&self) {
-        self.closed.store(true, Ordering::Release);
-        if let Ok(wake) = self.wake.lock()
-            && let Some(wake) = wake.as_ref()
-        {
-            let _ = wake.try_send(());
-        }
-    }
-}
-
-trait NotificationSink: Send {
-    fn notify(&mut self, message: &str);
-}
-
-struct ZbusNotificationSink {
-    connection: Option<zbus::blocking::Connection>,
-}
-
-impl ZbusNotificationSink {
-    fn connect() -> Self {
-        Self {
-            connection: zbus::blocking::Connection::session().ok(),
-        }
-    }
-}
-
-impl NotificationSink for ZbusNotificationSink {
-    fn notify(&mut self, message: &str) {
-        if self.connection.is_none() {
-            self.connection = zbus::blocking::Connection::session().ok();
-        }
-        let Some(connection) = self.connection.as_ref() else {
-            return;
-        };
-        if connection
-            .call_method(
-                Some("org.freedesktop.Notifications"),
-                "/org/freedesktop/Notifications",
-                Some("org.freedesktop.Notifications"),
-                "Notify",
-                &(
-                    "z13helper",
-                    0u32,
-                    "",
-                    "Performance Mode",
-                    message,
-                    Vec::<String>::new(),
-                    HashMap::<String, zbus::zvariant::Value>::new(),
-                    2000i32,
-                ),
-            )
-            .is_err()
-        {
-            self.connection = None;
-        }
-    }
-}
-
-pub struct NotificationOwner {
-    mailbox: Arc<NotificationMailbox>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl NotificationOwner {
-    pub fn start() -> Self {
-        let (wake_tx, wake_rx) = mpsc::sync_channel(1);
-        let mailbox = Arc::new(NotificationMailbox::default());
-        let thread_mailbox = Arc::clone(&mailbox);
-        let thread = match thread::Builder::new()
-            .name("z13helper-hud-notifications".into())
-            .spawn(move || {
-                notification_loop(ZbusNotificationSink::connect(), thread_mailbox, wake_rx)
-            }) {
-            Ok(thread) => thread,
-            Err(error) => {
-                tracing::warn!(%error, "could not start HUD notification owner; disabling fallback notifications");
-                return Self {
-                    mailbox,
-                    thread: None,
-                };
+/// Queue a desktop notification on GTK's own session bus connection. GDBus
+/// sends it from its worker thread, so this never blocks the UI.
+fn notify(state: &AppState, message: &str) {
+    let Some(bus) = state.app.dbus_connection() else {
+        return;
+    };
+    bus.call(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        Some(&notify_arguments(message)),
+        None,
+        gio::DBusCallFlags::NONE,
+        -1,
+        None::<&gio::Cancellable>,
+        |result| {
+            if let Err(error) = result {
+                tracing::debug!(%error, "desktop notification failed");
             }
-        };
-        *mailbox.wake.lock().expect("new HUD notification mailbox") = Some(wake_tx);
-        Self {
-            mailbox,
-            thread: Some(thread),
-        }
-    }
-
-    fn submit(&self, message: &str) {
-        if !self.mailbox.submit(message) {
-            tracing::debug!("HUD notification owner is stopping");
-        }
-    }
+        },
+    );
 }
 
-impl Drop for NotificationOwner {
-    fn drop(&mut self) {
-        self.mailbox.close();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-fn notification_loop<S: NotificationSink>(
-    mut sink: S,
-    mailbox: Arc<NotificationMailbox>,
-    wake_rx: mpsc::Receiver<()>,
-) {
-    while wake_rx.recv().is_ok() {
-        if mailbox.closed.load(Ordering::Acquire) {
-            return;
-        }
-        while let Some(message) = mailbox.take() {
-            sink.notify(&message);
-            if mailbox.closed.load(Ordering::Acquire) || !has_pending_notification(&mailbox) {
-                break;
-            }
-        }
-    }
-}
-
-fn has_pending_notification(mailbox: &NotificationMailbox) -> bool {
-    mailbox
-        .latest
-        .try_lock()
-        .map(|latest| latest.is_some())
-        .unwrap_or(true)
+fn notify_arguments(message: &str) -> glib::Variant {
+    (
+        "z13helper",
+        0u32,
+        "",
+        "Performance Mode",
+        message,
+        Vec::<String>::new(),
+        HashMap::<String, glib::Variant>::new(),
+        2000i32,
+    )
+        .to_variant()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    struct FakeSink {
-        seen: Arc<Mutex<Vec<String>>>,
-        seen_events: mpsc::Sender<usize>,
-        first_started: Option<mpsc::Sender<()>>,
-        release_first: Option<mpsc::Receiver<()>>,
-    }
-
-    impl NotificationSink for FakeSink {
-        fn notify(&mut self, message: &str) {
-            if let Some(started) = self.first_started.take() {
-                let _ = started.send(());
-                if let Some(release) = self.release_first.take() {
-                    let _ = release.recv();
-                }
-            }
-            let mut seen = self.seen.lock().unwrap();
-            seen.push(message.to_owned());
-            let _ = self.seen_events.send(seen.len());
-        }
-    }
-
-    fn fake_owner<S: NotificationSink + 'static>(
-        sink: S,
-    ) -> (Arc<NotificationMailbox>, JoinHandle<()>) {
-        let (wake_tx, wake_rx) = mpsc::sync_channel(1);
-        let mailbox = Arc::new(NotificationMailbox::default());
-        *mailbox.wake.lock().unwrap() = Some(wake_tx);
-        let thread_mailbox = Arc::clone(&mailbox);
-        let thread = thread::spawn(move || notification_loop(sink, thread_mailbox, wake_rx));
-        (mailbox, thread)
-    }
 
     #[test]
-    fn notification_burst_keeps_only_the_latest_pending_message() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let (first_started_tx, first_started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let (seen_events_tx, seen_events_rx) = mpsc::channel();
-        let (mailbox, thread) = fake_owner(FakeSink {
-            seen: Arc::clone(&seen),
-            seen_events: seen_events_tx,
-            first_started: Some(first_started_tx),
-            release_first: Some(release_rx),
-        });
-
-        assert!(mailbox.submit("first"));
-        first_started_rx
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap();
-        assert!(mailbox.submit("dropped"));
-        assert!(mailbox.submit("latest"));
-        release_tx.send(()).unwrap();
-        assert_eq!(seen_events_rx.recv_timeout(Duration::from_secs(1)), Ok(1));
-        assert_eq!(seen_events_rx.recv_timeout(Duration::from_secs(1)), Ok(2));
-        // A submit after the owner went idle is still delivered.
-        assert!(mailbox.submit("after idle"));
-        assert_eq!(seen_events_rx.recv_timeout(Duration::from_secs(1)), Ok(3));
-        mailbox.close();
-        thread.join().unwrap();
-        assert_eq!(
-            seen.lock().unwrap().as_slice(),
-            ["first", "latest", "after idle"]
-        );
-    }
-
-    #[test]
-    fn notification_owner_shutdown_is_joined_without_processing_after_close() {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let (mailbox, thread) = fake_owner(FakeSink {
-            seen: Arc::clone(&seen),
-            seen_events: mpsc::channel().0,
-            first_started: None,
-            release_first: None,
-        });
-        mailbox.close();
-        thread.join().unwrap();
-        assert!(seen.lock().unwrap().is_empty());
-        assert!(!mailbox.submit("after shutdown"));
+    fn notification_matches_the_freedesktop_signature() {
+        let arguments = notify_arguments("Turbo");
+        assert_eq!(arguments.type_().as_str(), "(susssasa{sv}i)");
+        assert_eq!(arguments.child_value(4).str(), Some("Turbo"));
     }
 }

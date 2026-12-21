@@ -12,7 +12,7 @@ use crate::controller::ControllerCapture;
 use crate::css;
 use crate::gamescope::Gamescope;
 use crate::profile_coordinator::{ApplyToken, ProfileCoordinator, ProfileOperationToken};
-use crate::{hud, main_window, power, subscribe, worker};
+use crate::{main_window, power, subscribe, worker};
 
 type ControllerActivation = (glib::WeakRef<gtk4::Widget>, Rc<dyn Fn()>);
 type ActiveProfileListener = Rc<dyn Fn(&AppState)>;
@@ -32,8 +32,10 @@ pub struct AppState {
     pub main_window: RefCell<Option<adw::ApplicationWindow>>,
     fans_window: RefCell<Option<gtk4::Window>>,
     main_window_visible: Cell<bool>,
+    /// Reloads daemon state into the main window, every second while visible.
+    main_refresh: RefCell<Option<Rc<dyn Fn()>>>,
+    main_refresh_timer: Cell<Option<glib::SourceId>>,
     pub gamescope: Option<Rc<Gamescope>>,
-    pub(crate) notification_owner: hud::NotificationOwner,
     controller_capture: Option<ControllerCapture>,
     controller_activations: RefCell<Vec<ControllerActivation>>,
     /// Refreshes views that show the active profile without a daemon round-trip.
@@ -82,8 +84,9 @@ impl AppState {
             main_window: RefCell::new(None),
             fans_window: RefCell::new(None),
             main_window_visible: Cell::new(false),
+            main_refresh: RefCell::new(None),
+            main_refresh_timer: Cell::new(None),
             gamescope,
-            notification_owner: hud::NotificationOwner::start(),
             controller_capture,
             controller_activations: RefCell::new(Vec::new()),
             active_profile_listener: RefCell::new(None),
@@ -404,24 +407,17 @@ impl AppState {
                     .coordinator
                     .borrow_mut()
                     .complete_apply(&worker_token, on_battery);
-                if let Some(Ok(_)) = &result {
-                    done.coordinator
-                        .borrow_mut()
-                        .record_applied(&worker_token.id);
-                }
                 match result {
-                    Some(Ok(response)) if completion.current => {
-                        {
+                    Some(Ok(response)) => {
+                        done.coordinator
+                            .borrow_mut()
+                            .record_applied(&worker_token.id);
+                        if completion.current {
                             done.config
                                 .borrow_mut()
                                 .set_active_for_power_source(&worker_token.id, on_battery);
+                            done.save_config();
                         }
-                        done.save_config();
-                        if !response.warnings.is_empty() {
-                            done.report_error(&response.warnings.join(" · "));
-                        }
-                    }
-                    Some(Ok(response)) => {
                         if !response.warnings.is_empty() {
                             done.report_error(&response.warnings.join(" · "));
                         }
@@ -522,10 +518,7 @@ impl AppState {
         }
         *self.main_window.borrow_mut() = Some(window.clone());
         subscribe::start(self, power::start(self));
-        self.main_window_visible.set(show);
-        if let Some(capture) = self.controller_capture.as_ref() {
-            capture.set_enabled(show);
-        }
+        self.set_main_window_visible(show);
         if let Some(gamescope) = self.gamescope.as_ref() {
             gamescope.prepare_main(&window, show);
         } else if show {
@@ -541,10 +534,7 @@ impl AppState {
         let Some(window) = self.main_window.borrow().clone() else {
             return;
         };
-        self.main_window_visible.set(true);
-        if let Some(capture) = self.controller_capture.as_ref() {
-            capture.set_enabled(true);
-        }
+        self.set_main_window_visible(true);
         if let Some(gamescope) = self.gamescope.as_ref() {
             gamescope.show();
         } else {
@@ -557,10 +547,7 @@ impl AppState {
         let Some(window) = self.main_window.borrow().clone() else {
             return;
         };
-        self.main_window_visible.set(false);
-        if let Some(capture) = self.controller_capture.as_ref() {
-            capture.set_enabled(false);
-        }
+        self.set_main_window_visible(false);
         if let Some(gamescope) = self.gamescope.as_ref() {
             // The overlay stays mapped while hidden; drop an open inline picker.
             if let Some(stack) = find_named_descendant(&window, "gamescope-main-pages")
@@ -582,8 +569,27 @@ impl AppState {
         }
     }
 
-    pub fn main_window_is_visible(&self) -> bool {
-        self.main_window_visible.get()
+    pub fn set_main_refresh(&self, refresh: impl Fn() + 'static) {
+        *self.main_refresh.borrow_mut() = Some(Rc::new(refresh));
+    }
+
+    /// Start or stop everything that runs only while the main window shows.
+    fn set_main_window_visible(&self, visible: bool) {
+        self.main_window_visible.set(visible);
+        if let Some(capture) = self.controller_capture.as_ref() {
+            capture.set_enabled(visible);
+        }
+        if let Some(timer) = self.main_refresh_timer.take() {
+            timer.remove();
+        }
+        if visible && let Some(refresh) = self.main_refresh.borrow().clone() {
+            refresh();
+            let timer = glib::timeout_add_seconds_local(1, move || {
+                refresh();
+                glib::ControlFlow::Continue
+            });
+            self.main_refresh_timer.set(Some(timer));
+        }
     }
 
     pub fn register_controller_activation(
