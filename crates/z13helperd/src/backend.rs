@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use z13helper_core::apply::{Daemon, apply_request, set_fans};
+use z13helper_core::apply::{Daemon, PptCheck, apply_request, set_fans};
 use z13helper_core::curve::{
     Curve, HIGH_POWER_THRESHOLD_W, fan_protection_required, high_power_curve,
 };
@@ -254,8 +254,14 @@ impl Daemon for PlatformHardware {
         Ok(None)
     }
 
-    fn tdp_set(&mut self, limits: TdpState) -> Result<Option<String>, DaemonError> {
-        self.sysfs.set_tdp(limits).map_err(DaemonError::Rejected)
+    fn tdp_set(
+        &mut self,
+        limits: TdpState,
+        check: PptCheck,
+    ) -> Result<Option<String>, DaemonError> {
+        self.sysfs
+            .set_tdp(limits, check)
+            .map_err(DaemonError::Rejected)
     }
 
     fn firmware_fans_set(
@@ -634,7 +640,7 @@ impl Backend {
                 // normalizes to PPD's stock table; preserving arbitrary
                 // externally-owned five-node PPT values remains unproven.
                 PlatformHardware::ppd_set_blocking(&original_ppd)
-                    .and_then(|_| self.hardware.sysfs.set_tdp(tdp))
+                    .and_then(|_| self.hardware.sysfs.set_tdp(tdp, PptCheck::Held))
                     .map_err(DaemonError::Rejected)
                     // Stock fast PPT (<= 86 W) sits at or below the observed firmware cap.
                     .map(|_| {

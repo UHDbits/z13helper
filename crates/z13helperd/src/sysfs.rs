@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use z13helper_core::apply::PptCheck;
 use z13helper_core::curve::{Curve, validate};
 use z13helper_core::protocol::{
     BatteryTelemetry, TdpState, validate_cpu_temp_limit, validate_undervolt,
@@ -96,7 +97,7 @@ impl Sysfs {
         self.smu_path("mp1_smu_cmd").exists() && self.smu_path("pm_table").exists()
     }
 
-    pub fn set_tdp(&self, state: TdpState) -> Result<Option<String>, String> {
+    pub fn set_tdp(&self, state: TdpState, check: PptCheck) -> Result<Option<String>, String> {
         let smu = self.has_smu();
         for (name, requested) in
             ARMOURY_PPT
@@ -125,7 +126,7 @@ impl Sysfs {
         // asus-armoury enforces a firmware range and lacks the APU limit, so
         // the exact limits go through the same MP1 interface ryzenadj uses.
         if smu {
-            return self.set_strix_halo_tdp(state);
+            return self.set_strix_halo_tdp(state, check);
         }
         Ok(None)
     }
@@ -411,7 +412,15 @@ impl Sysfs {
         decode_strix_halo_tctl(&table)
     }
 
-    fn set_strix_halo_tdp(&self, state: TdpState) -> Result<Option<String>, String> {
+    fn set_strix_halo_tdp(
+        &self,
+        state: TdpState,
+        check: PptCheck,
+    ) -> Result<Option<String>, String> {
+        let hold = match check {
+            PptCheck::Taken => Duration::ZERO,
+            PptCheck::Held => STRIX_HALO_POWER_LIMIT_HOLD,
+        };
         let expected = [
             (STRIX_HALO_STAPM_COMMAND, state.pl2_sppt, "STAPM limit"),
             (STRIX_HALO_FAST_LIMIT_COMMAND, state.fppt, "PPT fast limit"),
@@ -438,7 +447,16 @@ impl Sysfs {
                 }
                 Ok(())
             },
-            |capped_fast_ok| self.verify_strix_halo_tdp(state, capped_fast_ok),
+            |capped_fast_ok| {
+                poll_smu_power_limits(
+                    || self.read_strix_halo_power_limits(),
+                    strix_halo_expected(state),
+                    capped_fast_ok,
+                    STRIX_HALO_POWER_LIMIT_SETTLE_TIMEOUT,
+                    hold,
+                    STRIX_HALO_POWER_LIMIT_SETTLE_INTERVAL,
+                )
+            },
             // Fast alone dropping again after a resend is a firmware cap
             // rather than a BIOS update still in flight.
             || {
@@ -456,17 +474,6 @@ impl Sysfs {
                 state.fppt
             )
         }))
-    }
-
-    fn verify_strix_halo_tdp(&self, state: TdpState, capped_fast_ok: bool) -> Result<(), String> {
-        poll_smu_power_limits(
-            || self.read_strix_halo_power_limits(),
-            strix_halo_expected(state),
-            capped_fast_ok,
-            STRIX_HALO_POWER_LIMIT_SETTLE_TIMEOUT,
-            STRIX_HALO_POWER_LIMIT_HOLD,
-            STRIX_HALO_POWER_LIMIT_SETTLE_INTERVAL,
-        )
     }
 
     fn read_strix_halo_power_limits(&self) -> Result<[f32; 4], String> {
@@ -675,7 +682,9 @@ mod tests {
     fn tdp_is_written_to_armoury_without_legacy_wmi_nodes() {
         let root = root();
         armoury_fixture(&root, [60, 75, 86]);
-        Sysfs::new(&root).set_tdp(tdp(30, 40, 50)).unwrap();
+        Sysfs::new(&root)
+            .set_tdp(tdp(30, 40, 50), PptCheck::Held)
+            .unwrap();
         assert_eq!(armoury_value(&root, "ppt_pl1_spl"), "30\n");
         assert_eq!(armoury_value(&root, "ppt_pl2_sppt"), "40\n");
         assert_eq!(armoury_value(&root, "ppt_pl3_fppt"), "50\n");
@@ -687,7 +696,9 @@ mod tests {
     fn tdp_below_armoury_minimum_needs_smu() {
         let root = root();
         armoury_fixture(&root, [60, 75, 86]);
-        let error = Sysfs::new(&root).set_tdp(tdp(18, 18, 50)).unwrap_err();
+        let error = Sysfs::new(&root)
+            .set_tdp(tdp(18, 18, 50), PptCheck::Held)
+            .unwrap_err();
         assert!(error.contains("ryzen_smu"), "{error}");
         assert_eq!(armoury_value(&root, "ppt_pl1_spl"), "60\n");
         let _ = fs::remove_dir_all(root);
@@ -1034,6 +1045,27 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(accepted, [false, false, true]);
+    }
+
+    #[test]
+    fn smu_power_limit_verification_without_a_hold_waits_only_for_the_limits() {
+        let mut reads = 0;
+        let result = poll_smu_power_limits(
+            || {
+                reads += 1;
+                Ok(if reads < 3 {
+                    [86.0, 86.0, 70.0, 70.0]
+                } else {
+                    [71.0, 70.0, 52.0, 71.0]
+                })
+            },
+            [71, 70, 52, 71],
+            false,
+            Duration::from_secs(5),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert_eq!((result, reads), (Ok(()), 3));
     }
 
     #[test]

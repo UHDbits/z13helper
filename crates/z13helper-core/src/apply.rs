@@ -5,11 +5,21 @@ use crate::error::DaemonError;
 use crate::profile::{FanControlMode, default_cpu_temp_limit, stock_fan_curves};
 use crate::protocol::{ApplyRequest, TdpState};
 
+/// When written PPT limits count as applied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PptCheck {
+    /// Once the hardware reports them. Only for a write that a `Held` one follows.
+    Taken,
+    /// Once they also outlast the BIOS's delayed rewrites.
+    Held,
+}
+
 /// Hardware operations owned by `z13helperd`.
 pub trait Daemon {
     fn ppd_set(&mut self, profile: Option<&str>) -> Result<Option<String>, DaemonError>;
     /// Returns a warning when firmware held the limits but capped fast PPT.
-    fn tdp_set(&mut self, limits: TdpState) -> Result<Option<String>, DaemonError>;
+    fn tdp_set(&mut self, limits: TdpState, check: PptCheck)
+    -> Result<Option<String>, DaemonError>;
     fn firmware_fans_set(
         &mut self,
         curves: &[Curve; 2],
@@ -72,11 +82,13 @@ pub fn apply_request(
     {
         set_fans(daemon, request)?;
         if let Some(limits) = limits {
-            tdp_warning = daemon.tdp_set(limits)?;
+            tdp_warning = daemon.tdp_set(limits, PptCheck::Held)?;
         }
     } else {
+        // Power must be down before fans relax, but need not outlast the
+        // BIOS yet: the write after the fans waits for that.
         if let Some(limits) = limits {
-            daemon.tdp_set(limits)?;
+            daemon.tdp_set(limits, PptCheck::Taken)?;
         }
         if request.fan_curves.is_some() {
             set_fans(daemon, request)?;
@@ -85,7 +97,7 @@ pub fn apply_request(
         }
         // ASUS fan-mode WMI writes make the BIOS reapply its own PPT table.
         if let Some(limits) = limits {
-            tdp_warning = daemon.tdp_set(limits)?;
+            tdp_warning = daemon.tdp_set(limits, PptCheck::Held)?;
         }
     }
     warnings.extend(tdp_warning);
@@ -141,9 +153,13 @@ mod tests {
             self.call(format!("ppd:{}", profile.unwrap_or("off")))?;
             Ok(None)
         }
-        fn tdp_set(&mut self, limits: TdpState) -> Result<Option<String>, DaemonError> {
+        fn tdp_set(
+            &mut self,
+            limits: TdpState,
+            check: PptCheck,
+        ) -> Result<Option<String>, DaemonError> {
             self.call(format!(
-                "tdp:{}/{}/{}/{}/{}",
+                "tdp:{}/{}/{}/{}/{} {check:?}",
                 limits.pl1_spl, limits.pl2_sppt, limits.fppt, limits.apu_sppt, limits.platform_sppt
             ))?;
             Ok(self.tdp_warning.map(str::to_owned))
@@ -295,6 +311,7 @@ mod tests {
                 .unwrap();
             let last_tdp = calls.iter().rposition(|v| v.starts_with("tdp:")).unwrap();
             assert!(fan < last_tdp, "{calls:?}");
+            assert!(calls[last_tdp].ends_with("Held"), "{calls:?}");
         }
     }
 
@@ -345,7 +362,12 @@ mod tests {
             apply_request(&mut daemon, &request).unwrap();
             assert_eq!(
                 daemon.calls.into_inner(),
-                [format!("ppd:{ppd}").as_str(), tdp, "fans-release", tdp],
+                [
+                    format!("ppd:{ppd}"),
+                    format!("{tdp} Taken"),
+                    "fans-release".into(),
+                    format!("{tdp} Held"),
+                ],
                 "{id}"
             );
         }
