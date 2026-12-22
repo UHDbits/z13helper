@@ -361,14 +361,8 @@ mod tests {
     }
 
     #[test]
-    fn battery_limit_range_is_checked_before_use() {
-        assert!(parse_i32_in_range("39", "battery limit", 40..=100).is_err());
-        assert!(parse_i32_in_range("100", "battery limit", 40..=100).is_ok());
-    }
-
-    #[test]
-    fn power_and_undervolt_input_is_rejected_by_core_before_contacting_the_daemon() {
-        // Only invalid input: it must fail on core's rules, not on a daemon
+    fn out_of_range_input_is_rejected_before_contacting_the_daemon() {
+        // Only invalid input: it must fail on the range rules, not on a daemon
         // that is (or is not) running.
         for (args, message) in [
             (
@@ -378,6 +372,7 @@ mod tests {
             (&["tdp", "30", "20", "40"], "PL1 <= PL2 <= FPPT"),
             (&["tdp", "20", "30", "25"], "PL1 <= PL2 <= FPPT"),
             (&["undervolt", "-41"], "between -40 and 0"),
+            (&["battery-limit", "39"], "between 40 and 100"),
         ] {
             let error = run(args.iter().map(OsString::from)).unwrap_err();
             assert!(error.to_string().contains(message), "{args:?}: {error}");

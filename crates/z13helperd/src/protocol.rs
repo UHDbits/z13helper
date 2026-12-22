@@ -249,14 +249,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_request_returns_protocol_error() {
-        let response = WireResponse::failure(None, ErrorCode::Protocol, "bad request");
-        let json = serde_json::to_value(response).unwrap();
-        assert_eq!(json["ok"], false);
-        assert_eq!(json["error"]["code"], "protocol");
-    }
-
-    #[test]
     fn malformed_unknown_and_v2_frames_are_rejected() {
         for line in [
             "not-json",

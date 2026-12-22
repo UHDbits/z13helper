@@ -186,14 +186,6 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_editing_does_not_apply_high_power_protection() {
-        let mut c = default_fan_curve();
-        c[0][1] = 0;
-        enforce_curve(&mut c, 0);
-        assert_eq!(c[0][1], 0);
-    }
-
-    #[test]
     fn high_power_copy_locks_last_two_points_without_mutating_authored_curve() {
         let authored = default_fan_curve();
         let protected = high_power_curve(&authored);

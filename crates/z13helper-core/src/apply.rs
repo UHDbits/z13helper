@@ -211,16 +211,6 @@ mod tests {
     }
 
     #[test]
-    fn fan_failure_abandons_high_power() {
-        let mut daemon = RecordingDaemon {
-            fail_at: Some("firmware-fans"),
-            ..Default::default()
-        };
-        assert!(apply_request(&mut daemon, &request(80)).is_err());
-        assert!(!daemon.calls.borrow().iter().any(|v| v.starts_with("tdp:")));
-    }
-
-    #[test]
     fn every_apply_stage_stops_before_a_later_hardware_stage() {
         let mut request = request(80);
         request.undervolt = Some(-10);
@@ -269,19 +259,6 @@ mod tests {
     }
 
     #[test]
-    fn safe_power_is_lowered_before_fans() {
-        let mut daemon = RecordingDaemon::default();
-        apply_request(&mut daemon, &request(60)).unwrap();
-        let calls = daemon.calls.borrow();
-        let fan = calls
-            .iter()
-            .position(|v| v.starts_with("firmware-fans:"))
-            .unwrap();
-        let tdp = calls.iter().position(|v| v.starts_with("tdp:")).unwrap();
-        assert!(tdp < fan);
-    }
-
-    #[test]
     fn capped_power_limit_is_reported_once_as_a_warning() {
         for pl1 in [18, 80] {
             let mut daemon = RecordingDaemon {
@@ -295,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_power_is_reasserted_after_fan_writes() {
+    fn safe_power_is_lowered_before_fan_writes_and_reasserted_after() {
         // ASUS fan-mode WMI writes make the BIOS reapply its own PPT table.
         for fan_curves in [true, false] {
             let mut request = request(18);
@@ -309,6 +286,8 @@ mod tests {
                 .iter()
                 .position(|v| v.starts_with("firmware-fans:") || v == "fans-release")
                 .unwrap();
+            let first_tdp = calls.iter().position(|v| v.starts_with("tdp:")).unwrap();
+            assert!(first_tdp < fan, "{calls:?}");
             let last_tdp = calls.iter().rposition(|v| v.starts_with("tdp:")).unwrap();
             assert!(fan < last_tdp, "{calls:?}");
             assert!(calls[last_tdp].ends_with("Held"), "{calls:?}");

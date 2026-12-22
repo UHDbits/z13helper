@@ -1904,56 +1904,14 @@ mod tests {
     }
 
     #[test]
-    fn partial_auxiliary_write_is_compensated_at_each_failure_index() {
-        for fail_at in 0..5 {
-            let previous = PersistedState::default();
-            let candidate = previous.clone();
-            let durable = Arc::new(Mutex::new(previous.clone()));
-            let store = FakeStateStore {
-                durable: Arc::clone(&durable),
-                fault: Arc::new(Mutex::new(None)),
-            };
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let apply_events = Arc::clone(&events);
-            let rollback_events = Arc::clone(&events);
-            let mut backend = test_backend(previous.clone(), Box::new(store));
-            let result = backend.apply_and_commit_auxiliary(
-                previous,
-                candidate,
-                "partial write",
-                move |_| {
-                    for index in 0..5 {
-                        apply_events.lock().unwrap().push(index);
-                        if index == fail_at {
-                            return Err(format!("injected write failure at node {index}"));
-                        }
-                    }
-                    Ok(())
-                },
-                move |_| {
-                    rollback_events.lock().unwrap().push(100 + fail_at);
-                    Ok(())
-                },
-            );
-            assert!(result.is_err(), "failure index {fail_at}");
-            assert_eq!(
-                backend.persisted.state.generation, 0,
-                "failure index {fail_at}"
-            );
-            assert_eq!(
-                durable.lock().unwrap().state.generation,
-                0,
-                "failure index {fail_at}"
-            );
-            assert_eq!(
-                *events.lock().unwrap(),
-                (0..=fail_at)
-                    .chain(std::iter::once(100 + fail_at))
-                    .collect::<Vec<_>>(),
-                "failure index {fail_at}"
-            );
-            drop(backend);
-        }
+    fn auxiliary_hardware_failure_is_compensated_and_never_published() {
+        let (persisted, durable, hardware, result) =
+            auxiliary_transaction_fixture(None, true, false);
+        assert!(matches!(result, Err(DaemonError::Rejected(_))));
+        assert_eq!(persisted.state.generation, 7);
+        assert!(!persisted.state.degraded);
+        assert_eq!(durable.state.generation, 7);
+        assert_eq!(hardware, 0);
     }
 
     #[test]

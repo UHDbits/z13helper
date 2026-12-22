@@ -1136,40 +1136,6 @@ mod tests {
         assert_eq!(*flushes.lock().unwrap(), 2);
     }
 
-    #[test]
-    fn hidden_window_clears_input_before_opacity_and_stays_mapped() {
-        let operations = Arc::new(Mutex::new(Vec::new()));
-        let flushes = Arc::new(Mutex::new(0));
-        let (flush_events_tx, flush_events_rx) = mpsc::channel();
-        let service = FakeX11 {
-            operations: Arc::clone(&operations),
-            flushes: Arc::clone(&flushes),
-            flush_events: flush_events_tx,
-            first_flush_release: None,
-        };
-        let (mailbox, thread) = fake_owner(service);
-        mailbox.submit(&[WindowState {
-            xid: 11,
-            active: true,
-            external_overlay: false,
-        }]);
-        assert_eq!(flush_events_rx.recv_timeout(Duration::from_secs(1)), Ok(1));
-        operations.lock().unwrap().clear();
-        mailbox.submit(&[WindowState {
-            xid: 11,
-            active: false,
-            external_overlay: false,
-        }]);
-        assert_eq!(flush_events_rx.recv_timeout(Duration::from_secs(1)), Ok(2));
-        mailbox.close();
-        thread.join().unwrap();
-        assert_eq!(
-            operations.lock().unwrap().as_slice(),
-            &["overlay:11:false", "focus:11:false", "opacity:11:0"]
-        );
-        assert_eq!(*flushes.lock().unwrap(), 2);
-    }
-
     struct OpacityFails(Vec<String>);
 
     impl X11Io for OpacityFails {

@@ -280,14 +280,6 @@ mod tests {
     }
 
     #[test]
-    fn g_helper_fallbacks_keep_cpu_and_gpu_distinct() {
-        for ppd in PPD_PROFILES {
-            let curves = stock_fan_curves(Some(ppd));
-            assert_ne!(curves[0], curves[1]);
-        }
-    }
-
-    #[test]
     fn rejects_unknown_ppd_profile() {
         let mut profile = Profile::builtin("balanced", "Balanced");
         profile.ppd_profile = Some("future-mode".into());

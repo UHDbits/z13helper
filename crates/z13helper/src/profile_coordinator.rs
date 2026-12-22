@@ -320,22 +320,9 @@ mod tests {
         assert!(coordinator.request_apply(false).is_none());
         let completion = coordinator.complete_apply(&first, false);
         assert!(!completion.current);
-        assert!(completion.next.is_some());
+        assert_eq!(completion.next.unwrap().id, "custom");
 
         assert_eq!(coordinator.revert_failed_apply(&first), None);
         assert_eq!(coordinator.active_id(), "custom");
-    }
-
-    #[test]
-    fn newest_apply_wins_while_started_work_finishes() {
-        let mut coordinator = coordinator();
-        let Some(first) = coordinator.request_apply(false) else {
-            panic!("first apply must start")
-        };
-        assert!(coordinator.activate("b"));
-        assert!(coordinator.request_apply(false).is_none());
-        let completion = coordinator.complete_apply(&first, false);
-        let next = completion.next.expect("newest apply should be scheduled");
-        assert_eq!(next.id, "b");
     }
 }

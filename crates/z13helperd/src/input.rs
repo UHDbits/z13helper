@@ -999,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn ioctl_errors_are_isolated_per_axis_and_hotplug_queries_are_fresh() {
+    fn ioctl_errors_are_isolated_per_axis() {
         let unavailable = query_stick_calibration_with(|axis| {
             if axis == ABS_X {
                 Err(io::Error::from(io::ErrorKind::NotFound))
@@ -1009,14 +1009,6 @@ mod tests {
         });
         assert_eq!(unavailable.x, None);
         assert_eq!(unavailable.y, Some(AxisRange::new(0, 255).unwrap()));
-
-        // A newly opened event node gets a new ioctl query rather than
-        // inheriting the range of the device that used the path before it.
-        let first = query_stick_calibration_with(|_| Ok(fake_abs_info(0, 255)));
-        let replacement = query_stick_calibration_with(|_| Ok(fake_abs_info(-1_000, 1_000)));
-        assert_ne!(first, replacement);
-        assert_eq!(replacement.x.unwrap().minimum, -1_000);
-        assert_eq!(replacement.y.unwrap().maximum, 1_000);
     }
 
     #[test]

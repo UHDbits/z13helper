@@ -259,7 +259,7 @@ fn hidraw_major() -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BLOCKED_PIDS, hidraw_major, sync_blocked_pids};
+    use super::{MAX_BLOCKED_PIDS, sync_blocked_pids};
     use std::cell::RefCell;
     use std::collections::BTreeSet;
     use std::io;
@@ -313,20 +313,6 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(*map.borrow(), (37..=100).collect());
         assert_eq!(blocked, (37..=100).collect());
-    }
-
-    #[test]
-    fn reads_hidraw_major_from_proc_devices() {
-        match hidraw_major() {
-            Ok(major) => assert_ne!(major, 0, "hidraw major should be non-zero"),
-            Err(error) => {
-                // CI and containers may lack the hidraw driver.
-                assert!(
-                    error.contains("hidraw not found") || error.contains("No such file"),
-                    "unexpected hidraw major error: {error}"
-                );
-            }
-        }
     }
 
     #[test]

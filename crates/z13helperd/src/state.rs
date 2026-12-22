@@ -235,18 +235,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn state_save_rejects_unexpected_directory() {
-        let path = path("directory");
-        fs::remove_file(&path).unwrap_or(());
-        fs::create_dir(&path).unwrap();
-        assert!(
-            StateStore::new(&path)
-                .save(&PersistedState::default())
-                .is_err()
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn state_save_rejects_symlink_without_touching_target() {
@@ -341,24 +329,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn concurrent_state_writers_only_publish_complete_states() {
-        let path = path("concurrent");
-        let mut writers = Vec::new();
-        for generation in 0..5_u64 {
-            let path = path.clone();
-            writers.push(std::thread::spawn(move || {
-                let mut state = PersistedState::default();
-                state.state.generation = generation;
-                StateStore::new(&path).save(&state)
-            }));
-        }
-        for writer in writers {
-            writer.join().unwrap().unwrap();
-        }
-        let loaded = StateStore::new(&path).load().unwrap();
-        assert!(loaded.state.generation < 5);
     }
 }

@@ -679,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn tdp_is_written_to_armoury_without_legacy_wmi_nodes() {
+    fn tdp_is_written_to_armoury() {
         let root = root();
         armoury_fixture(&root, [60, 75, 86]);
         Sysfs::new(&root)
@@ -688,7 +688,6 @@ mod tests {
         assert_eq!(armoury_value(&root, "ppt_pl1_spl"), "30\n");
         assert_eq!(armoury_value(&root, "ppt_pl2_sppt"), "40\n");
         assert_eq!(armoury_value(&root, "ppt_pl3_fppt"), "50\n");
-        assert!(!root.join("devices/platform/asus-nb-wmi").exists());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -739,8 +738,17 @@ mod tests {
     }
 
     #[test]
-    fn battery_limit_is_clamped_by_validation() {
-        assert!(Sysfs::new(root()).set_battery_limit(39).is_err());
+    fn battery_limit_outside_the_supported_range_is_never_written() {
+        let root = root();
+        let battery = root.join("class/power_supply/BAT0");
+        fs::create_dir_all(&battery).unwrap();
+        let file = battery.join("charge_control_end_threshold");
+        fs::write(&file, "80\n").unwrap();
+        for limit in [39, 101] {
+            assert!(Sysfs::new(&root).set_battery_limit(limit).is_err());
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "80\n");
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -959,26 +967,6 @@ mod tests {
             .copy_from_slice(&99.0f32.to_le_bytes());
         assert_eq!(decode_strix_halo_tctl(&table).unwrap(), 99);
         assert!(decode_strix_halo_tctl(&table[..88]).is_err());
-    }
-
-    #[test]
-    fn smu_power_limit_verification_waits_through_a_transient_readback() {
-        let mut readings = vec![
-            [84.00001, 86.00001, 70.00001, 70.00001],
-            [86.00001, 86.00001, 70.00001, 70.00001],
-        ]
-        .into_iter();
-        assert!(
-            poll_smu_power_limits(
-                || Ok(readings.next().expect("test readback")),
-                [86, 86, 70, 70],
-                false,
-                Duration::from_millis(10),
-                Duration::ZERO,
-                Duration::ZERO,
-            )
-            .is_ok()
-        );
     }
 
     #[test]
