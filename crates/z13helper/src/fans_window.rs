@@ -766,6 +766,8 @@ impl FanControls {
             label
         };
         let status = dim_label("Fan control: checking…");
+        // A long daemon error must not widen the window.
+        status.set_wrap(true);
         // `load` fills the curves before the window is shown.
         let [first, second] = stock_fan_curves(None);
         let first_label = dim_label("");
