@@ -19,7 +19,17 @@ use std::cell::{Cell, OnceCell};
 
 const APPLICATION_ID: &str = "com.ashtonantila.z13helper";
 
+/// `tracing` events go to GLib's log, so warnings reach the journal or the
+/// terminal. `G_MESSAGES_DEBUG=all` also shows info and debug messages.
+static LOGGER: glib::GlibLogger = glib::GlibLogger::new(
+    glib::GlibLoggerFormat::Plain,
+    glib::GlibLoggerDomain::CrateTarget,
+);
+
 fn main() {
+    if log::set_logger(&LOGGER).is_ok() {
+        log::set_max_level(log::LevelFilter::Debug);
+    }
     gamescope::select_gdk_backend();
     let prefer_dark = consume_legacy_dark_preference();
     let app = adw::Application::new(Some(APPLICATION_ID), gio::ApplicationFlags::empty());

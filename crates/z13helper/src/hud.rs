@@ -25,7 +25,7 @@ pub fn show(state: &Rc<AppState>, profile_name: &str, on_battery: bool) {
 
 fn try_popup(state: &Rc<AppState>, message: &str) -> bool {
     let gamescope = state.gamescope.as_ref();
-    let layer_shell = gtk4_layer_shell::is_supported();
+    let layer_shell = gamescope.is_none() && gtk4_layer_shell::is_supported();
     if gamescope.is_none() && !layer_shell {
         return false;
     }
