@@ -179,7 +179,7 @@ impl FansWindow {
     }
 
     /// Fill every control from the edited profile.
-    fn reload(&self) {
+    pub fn reload(&self) {
         let id = self.edit.state.editing_profile_id();
         let (index, profile) = {
             let config = self.edit.state.config.borrow();

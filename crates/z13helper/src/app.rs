@@ -324,6 +324,11 @@ impl AppState {
                         if committed == Some(true) {
                             changed = true;
                             changed_active |= done.active_profile_id() == *id;
+                            if let Some(fans) = done.fans_window.get()
+                                && done.editing_profile_id() == *id
+                            {
+                                fans.reload();
+                            }
                         }
                         if !done.operation_is_current(token) && done.active_profile_id() == *id {
                             // A stale read may have completed after an edit;
