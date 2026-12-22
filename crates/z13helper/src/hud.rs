@@ -12,6 +12,7 @@ use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
 use crate::app::AppState;
+use crate::widgets::set_margins;
 
 pub fn show(state: &Rc<AppState>, profile_name: &str, on_battery: bool) {
     let glyph = if on_battery { "🔋" } else { "🔌" };
@@ -42,10 +43,7 @@ fn try_popup(state: &Rc<AppState>, message: &str) -> bool {
 
     let label = gtk::Label::new(Some(message));
     label.add_css_class("hud-label");
-    label.set_margin_top(24);
-    label.set_margin_bottom(24);
-    label.set_margin_start(24);
-    label.set_margin_end(24);
+    set_margins(&label, 24);
     window.set_child(Some(&label));
 
     if let Some(gamescope) = gamescope {

@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -6,16 +6,18 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::AdwDialogExt;
 use z13helper_client::{Client, DaemonError};
-use z13helper_core::{ApplyRequest, Command, Config, ControllerAction};
+use z13helper_core::{ApplyRequest, Command, Config, ControllerAction, WireStatus};
 
 use crate::controller::ControllerCapture;
 use crate::css;
+use crate::fans_window::FansWindow;
 use crate::gamescope::Gamescope;
 use crate::profile_coordinator::{ApplyToken, ProfileCoordinator, ProfileOperationToken};
 use crate::{main_window, power, subscribe, worker};
 
 type ControllerActivation = (glib::WeakRef<gtk4::Widget>, Rc<dyn Fn()>);
 type ActiveProfileListener = Rc<dyn Fn(&AppState)>;
+type StatusListener = Rc<dyn Fn(&Result<WireStatus, DaemonError>)>;
 
 /// UI-owned state. The client is cloneable; every daemon call is moved to a
 /// worker thread by the individual views.
@@ -28,20 +30,24 @@ pub struct AppState {
     config_writable: Cell<bool>,
     pub client: Client,
     pub on_battery: Cell<bool>,
-    pub undervolt_available: Cell<Option<bool>>,
     pub main_window: RefCell<Option<adw::ApplicationWindow>>,
-    fans_window: RefCell<Option<gtk4::Window>>,
+    /// Built when first opened, then kept.
+    pub fans_window: OnceCell<Rc<FansWindow>>,
     main_window_visible: Cell<bool>,
-    /// Reloads daemon state into the main window, every second while visible.
-    main_refresh: RefCell<Option<Rc<dyn Fn()>>>,
-    main_refresh_timer: Cell<Option<glib::SourceId>>,
+    fans_window_visible: Cell<bool>,
+    /// Views fed from daemon state, every second while a window shows it.
+    status_listeners: RefCell<Vec<StatusListener>>,
+    status_timer: Cell<Option<glib::SourceId>>,
+    reading_status: Cell<bool>,
+    last_status: RefCell<Option<Result<WireStatus, DaemonError>>>,
     pub gamescope: Option<Rc<Gamescope>>,
     controller_capture: Option<ControllerCapture>,
     controller_activations: RefCell<Vec<ControllerActivation>>,
     /// Refreshes views that show the active profile without a daemon round-trip.
     active_profile_listener: RefCell<Option<ActiveProfileListener>>,
     pub persistent_banner: RefCell<Option<adw::Banner>>,
-    toast_overlays: RefCell<Vec<glib::WeakRef<adw::ToastOverlay>>>,
+    main_toasts: OnceCell<adw::ToastOverlay>,
+    fans_toasts: OnceCell<adw::ToastOverlay>,
     pending_persistent_error: RefCell<Option<String>>,
     pending_toast: RefCell<Option<String>>,
 }
@@ -80,18 +86,21 @@ impl AppState {
             config_writable: Cell::new(config_writable),
             client,
             on_battery: Cell::new(false),
-            undervolt_available: Cell::new(None),
             main_window: RefCell::new(None),
-            fans_window: RefCell::new(None),
+            fans_window: OnceCell::new(),
             main_window_visible: Cell::new(false),
-            main_refresh: RefCell::new(None),
-            main_refresh_timer: Cell::new(None),
+            fans_window_visible: Cell::new(false),
+            status_listeners: RefCell::new(Vec::new()),
+            status_timer: Cell::new(None),
+            reading_status: Cell::new(false),
+            last_status: RefCell::new(None),
             gamescope,
             controller_capture,
             controller_activations: RefCell::new(Vec::new()),
             active_profile_listener: RefCell::new(None),
             persistent_banner: RefCell::new(None),
-            toast_overlays: RefCell::new(Vec::new()),
+            main_toasts: OnceCell::new(),
+            fans_toasts: OnceCell::new(),
             pending_persistent_error: RefCell::new(pending_error),
             pending_toast: RefCell::new(None),
         })
@@ -456,8 +465,7 @@ impl AppState {
 
     pub fn report_error(&self, message: &str) {
         tracing::error!(%message, "z13helper error");
-        let target = self.visible_toast_overlay();
-        if let Some(overlay) = target {
+        if let Some(overlay) = self.visible_toast_overlay() {
             overlay.add_toast(adw::Toast::new(message));
         } else {
             *self.pending_toast.borrow_mut() = Some(message.into());
@@ -473,28 +481,22 @@ impl AppState {
         }
     }
 
-    pub fn register_toast_overlay(&self, overlay: &adw::ToastOverlay) {
-        self.toast_overlays.borrow_mut().push(overlay.downgrade());
-        self.flush_pending_toast();
+    pub fn set_main_toasts(&self, overlay: &adw::ToastOverlay) {
+        let _ = self.main_toasts.set(overlay.clone());
     }
 
-    fn visible_toast_overlay(&self) -> Option<adw::ToastOverlay> {
-        let main = self.main_window.borrow().clone();
-        let mut overlays = self.toast_overlays.borrow_mut();
-        overlays.retain(|overlay| overlay.upgrade().is_some());
-        overlays.iter().rev().find_map(|overlay| {
-            let overlay = overlay.upgrade()?;
-            let window = overlay.root()?.downcast::<gtk4::Window>().ok()?;
-            let visible = if main
-                .as_ref()
-                .is_some_and(|main| main.upcast_ref::<gtk4::Window>() == &window)
-            {
-                self.main_window_visible.get()
-            } else {
-                window.is_visible()
-            };
-            visible.then_some(overlay)
-        })
+    pub fn set_fans_toasts(&self, overlay: &adw::ToastOverlay) {
+        let _ = self.fans_toasts.set(overlay.clone());
+    }
+
+    fn visible_toast_overlay(&self) -> Option<&adw::ToastOverlay> {
+        if self.fans_window_shows() {
+            self.fans_toasts.get()
+        } else if self.main_window_visible.get() {
+            self.main_toasts.get()
+        } else {
+            None
+        }
     }
 
     fn flush_pending_toast(&self) {
@@ -517,6 +519,8 @@ impl AppState {
             self.report_persistent_error(&message);
         }
         *self.main_window.borrow_mut() = Some(window.clone());
+        // Fill the views once even when starting hidden.
+        self.refresh_status();
         subscribe::start(self, power::start(self));
         self.set_main_window_visible(show);
         if let Some(gamescope) = self.gamescope.as_ref() {
@@ -530,7 +534,7 @@ impl AppState {
         self.flush_pending_toast();
     }
 
-    pub fn show_window(&self) {
+    pub fn show_window(self: &Rc<Self>) {
         let Some(window) = self.main_window.borrow().clone() else {
             return;
         };
@@ -543,7 +547,7 @@ impl AppState {
         self.flush_pending_toast();
     }
 
-    pub fn hide_window(&self) {
+    pub fn hide_window(self: &Rc<Self>) {
         let Some(window) = self.main_window.borrow().clone() else {
             return;
         };
@@ -561,7 +565,7 @@ impl AppState {
         }
     }
 
-    pub fn toggle_window(&self) {
+    pub fn toggle_window(self: &Rc<Self>) {
         if self.main_window_visible.get() {
             self.hide_window();
         } else {
@@ -569,27 +573,70 @@ impl AppState {
         }
     }
 
-    pub fn set_main_refresh(&self, refresh: impl Fn() + 'static) {
-        *self.main_refresh.borrow_mut() = Some(Rc::new(refresh));
-    }
-
-    /// Start or stop everything that runs only while the main window shows.
-    fn set_main_window_visible(&self, visible: bool) {
+    fn set_main_window_visible(self: &Rc<Self>, visible: bool) {
         self.main_window_visible.set(visible);
         if let Some(capture) = self.controller_capture.as_ref() {
             capture.set_enabled(visible);
         }
-        if let Some(timer) = self.main_refresh_timer.take() {
+        self.sync_status_timer();
+    }
+
+    pub fn set_fans_window_visible(self: &Rc<Self>, visible: bool) {
+        self.fans_window_visible.set(visible);
+        self.sync_status_timer();
+    }
+
+    /// Under gamescope, Fans + Power is hidden together with the main window.
+    fn fans_window_shows(&self) -> bool {
+        self.fans_window_visible.get()
+            && (self.gamescope.is_none() || self.main_window_visible.get())
+    }
+
+    /// Call `listener` with the latest known state, then with every new one.
+    pub fn add_status_listener(
+        &self,
+        listener: impl Fn(&Result<WireStatus, DaemonError>) + 'static,
+    ) {
+        if let Some(status) = self.last_status.borrow().as_ref() {
+            listener(status);
+        }
+        self.status_listeners.borrow_mut().push(Rc::new(listener));
+    }
+
+    /// Poll daemon state only while a window shows it.
+    fn sync_status_timer(self: &Rc<Self>) {
+        if let Some(timer) = self.status_timer.take() {
             timer.remove();
         }
-        if visible && let Some(refresh) = self.main_refresh.borrow().clone() {
-            refresh();
-            let timer = glib::timeout_add_seconds_local(1, move || {
-                refresh();
-                glib::ControlFlow::Continue
-            });
-            self.main_refresh_timer.set(Some(timer));
+        if !self.main_window_visible.get() && !self.fans_window_shows() {
+            return;
         }
+        self.refresh_status();
+        let state = self.clone();
+        let timer = glib::timeout_add_seconds_local(1, move || {
+            state.refresh_status();
+            glib::ControlFlow::Continue
+        });
+        self.status_timer.set(Some(timer));
+    }
+
+    fn refresh_status(self: &Rc<Self>) {
+        if self.reading_status.replace(true) {
+            return;
+        }
+        let client = self.client.clone();
+        let state = self.clone();
+        worker::blocking(
+            move || client.get_state(),
+            move |status| {
+                state.reading_status.set(false);
+                let listeners = state.status_listeners.borrow().clone();
+                for listener in listeners {
+                    listener(&status);
+                }
+                state.last_status.replace(Some(status));
+            },
+        );
     }
 
     pub fn register_controller_activation(
@@ -705,14 +752,6 @@ impl AppState {
         } else {
             window.set_visible(false);
         }
-    }
-
-    pub fn fans_window(&self) -> Option<gtk4::Window> {
-        self.fans_window.borrow().clone()
-    }
-
-    pub fn set_fans_window(&self, window: &gtk4::Window) {
-        *self.fans_window.borrow_mut() = Some(window.clone());
     }
 }
 

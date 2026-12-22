@@ -5,12 +5,15 @@ mod css;
 mod curve_editor;
 mod fans_window;
 mod gamescope;
+mod gamescope_choice;
 mod hud;
 mod main_window;
 mod power;
 mod profile_coordinator;
+mod profile_edit;
 mod subscribe;
 mod sync;
+mod widgets;
 mod worker;
 
 use gtk4::prelude::*;
