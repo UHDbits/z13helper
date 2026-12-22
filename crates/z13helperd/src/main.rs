@@ -14,13 +14,12 @@ use anyhow::{Context, Result, bail};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use z13helper_core::error::ErrorCode;
 use z13helper_core::protocol::{
-    Command, DaemonEvent, DaemonEventKind, EventTopic, MAX_FRAME_BYTES, PROTOCOL_VERSION,
-    RequestId, RequestOutcome, WireResponse,
+    COMMAND_TIMEOUT, Command, DaemonEvent, DaemonEventKind, EventTopic, MAX_FRAME_BYTES,
+    PROTOCOL_VERSION, RequestId, RequestOutcome, WireResponse,
 };
 use z13helperd::ec::{EcMailbox, LinuxPortIo};
 use z13helperd::executor::{
-    BackendExecutor, CommandSubmission, ExecutorEvent, OutcomeKey, REQUEST_QUEUE_DEADLINE,
-    peer_alive,
+    BackendExecutor, CommandSubmission, ExecutorEvent, OutcomeKey, peer_alive,
 };
 use z13helperd::hotplug::HidrawWatch;
 use z13helperd::input::{ControllerCapture, spawn_button_watcher};
@@ -37,7 +36,6 @@ const LOCK_PATH: &str = "/run/z13helper/z13helperd.lock";
 const MAX_ACTIVE_CLIENTS: usize = 64;
 const REQUEST_READ_BUDGET: Duration = Duration::from_secs(2);
 const MAX_ACCEPTS_PER_PUMP: usize = 8;
-const BACKEND_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SUBSCRIBERS: usize = 64;
 const BUTTON_EVENT_CAPACITY: usize = 8;
 const CONTROLLER_ACTION_CAPACITY: usize = 32;
@@ -280,7 +278,7 @@ fn run_command(
 ) -> Result<()> {
     let request_id = key.request_id;
     let peer = stream.try_clone().context("duplicate client stream")?;
-    let deadline = Instant::now() + REQUEST_QUEUE_DEADLINE;
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
     let receiver = match executor.submit_command(key, command, peer, deadline) {
         Ok(CommandSubmission::Accepted(receiver)) => receiver,
         Ok(CommandSubmission::Existing(response)) => {
@@ -295,7 +293,7 @@ fn run_command(
     let queued = WireResponse::progress(request_id, RequestOutcome::Queued);
     write_response(&mut stream, &queued)?;
     loop {
-        let response = match receiver.recv_timeout(BACKEND_RESPONSE_TIMEOUT) {
+        let response = match receiver.recv_timeout(COMMAND_TIMEOUT) {
             Ok(response) => response,
             Err(error) => {
                 tracing::warn!(

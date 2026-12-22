@@ -17,9 +17,7 @@ use crate::protocol::{changes_state, execute};
 /// barriers so a request flood cannot prevent suspend or shutdown admission.
 pub const BACKEND_QUEUE_CAPACITY: usize = 32;
 pub const LIFECYCLE_RESERVE: usize = 2;
-pub const REQUEST_QUEUE_DEADLINE: Duration = Duration::from_secs(10);
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LIFECYCLE_EVENTS: usize = 8;
 /// GetState observes on demand, at most this often.
 const TELEMETRY_MAX_AGE: Duration = Duration::from_millis(900);
@@ -365,7 +363,9 @@ impl BackendExecutor {
                 }
             })
             .map_err(|error| error.to_string())?;
-        match ready_receiver.recv_timeout(STARTUP_TIMEOUT) {
+        // No deadline: restoring a profile can take as long as an apply, and
+        // giving up would restart the daemon into the same wait.
+        match ready_receiver.recv() {
             Ok(Ok(())) => Ok(Self {
                 sender: Mutex::new(Some(sender)),
                 admission,
@@ -373,18 +373,8 @@ impl BackendExecutor {
                 outcomes,
                 owner: Mutex::new(Some(owner)),
             }),
-            Ok(Err(error)) => {
-                let _ = owner.join();
-                Err(error)
-            }
-            Err(error) => {
-                // The backend may already have acquired hardware while the
-                // handshake timed out. Disconnect its receiver and join; do
-                // not detach a thread that owns hardware.
-                drop(sender);
-                let _ = owner.join();
-                Err(format!("backend startup timed out: {error}"))
-            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err("backend owner stopped during startup".into()),
         }
     }
 

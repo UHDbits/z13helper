@@ -9,12 +9,14 @@ use std::time::Duration;
 use z13helper_core::curve::Curve;
 use z13helper_core::error::{DaemonError, ErrorCode};
 use z13helper_core::protocol::{
-    ApplyRequest, ApplyResponse, ClientId, Command, DaemonEvent, EventTopic, MAX_FRAME_BYTES,
-    PROTOCOL_VERSION, ProbeReply, RequestId, RequestOutcome, WireRequest, WireResponse, WireStatus,
+    ApplyRequest, ApplyResponse, COMMAND_TIMEOUT, ClientId, Command, DaemonEvent, EventTopic,
+    MAX_FRAME_BYTES, PROTOCOL_VERSION, ProbeReply, RequestId, RequestOutcome, WireRequest,
+    WireResponse, WireStatus,
 };
 
 const DEFAULT_SOCKET: &str = "/run/z13helper/z13helperd.sock";
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// The daemon acknowledges a request at once; only running it takes longer.
+const ACKNOWLEDGE_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static CLIENT_ID: std::sync::OnceLock<ClientId> = std::sync::OnceLock::new();
 
@@ -43,8 +45,8 @@ impl Client {
     fn dial(&self) -> Result<UnixStream, DaemonError> {
         let stream = UnixStream::connect(&self.socket_path).map_err(classify_dial_error)?;
         stream
-            .set_read_timeout(Some(COMMAND_TIMEOUT))
-            .and_then(|_| stream.set_write_timeout(Some(COMMAND_TIMEOUT)))
+            .set_read_timeout(Some(ACKNOWLEDGE_TIMEOUT))
+            .and_then(|_| stream.set_write_timeout(Some(ACKNOWLEDGE_TIMEOUT)))
             .map_err(map_io_error)?;
         Ok(stream)
     }
@@ -111,6 +113,10 @@ impl Client {
                     RequestOutcome::Queued | RequestOutcome::Started
                 )
             {
+                reader
+                    .get_ref()
+                    .set_read_timeout(Some(COMMAND_TIMEOUT))
+                    .map_err(map_io_error)?;
                 continue;
             }
             if response.ok {

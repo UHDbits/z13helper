@@ -384,6 +384,11 @@ pub struct DaemonState {
     pub degraded: bool,
 }
 
+/// How long a queued command may wait to start, and then to finish. An apply
+/// verifies the power limits twice and may roll back with two more checks,
+/// each taking up to 7.5 s while the BIOS rewrites them.
+pub const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// The protocol-v3 status representation. This is deliberately separate from
 /// [`DaemonState`]: the latter is the schema-v1 persisted snapshot and retains
 /// its historical fields for on-disk compatibility, while this DTO is the

@@ -10,7 +10,6 @@ use crate::service::{Controller, DIRECT_TICK_INTERVAL, MODEL};
 
 const COMMAND_CAPACITY: usize = 8;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DirectSnapshot {
@@ -369,14 +368,8 @@ where
     };
 
     let probe = ready_receiver
-        .recv_timeout(STARTUP_TIMEOUT)
-        .unwrap_or_else(|error| {
-            Err(match error {
-                RecvTimeoutError::Timeout => "direct runtime startup timed out",
-                RecvTimeoutError::Disconnected => "direct runtime owner stopped during startup",
-            }
-            .to_owned())
-        })?;
+        .recv()
+        .unwrap_or_else(|_| Err("direct runtime owner stopped during startup".into()))?;
     Ok((runtime, probe))
 }
 
