@@ -149,10 +149,12 @@ z13helperctl status
 z13helperctl probe
 z13helperctl watch [event]
 z13helperctl apply <json-file|->
+z13helperctl outcome <client-id> <request-id>
 z13helperctl ppd <profile|off>
 z13helperctl tdp <pl1> <pl2> <fppt> [apu-sppt platform-sppt]
 z13helperctl undervolt <-40..0|off>
-z13helperctl fans <firmware|direct|off> [curves-json-file]
+z13helperctl fans off
+z13helperctl fans <firmware|direct> <curves-json-file>
 z13helperctl lighting <keyboard|lightbar> <off|mode> [color] [brightness]
 z13helperctl battery-limit <40..100>
 z13helperctl battery-charge-once <on|off>

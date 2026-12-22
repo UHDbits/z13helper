@@ -6,7 +6,7 @@ The Cargo workspace has five crates:
 
 | Crate | Boundary |
 |---|---|
-| `z13helper-core` | Pure profiles, v2 protocol, errors, config, curve math, safety policy, apply planning |
+| `z13helper-core` | Pure profiles, v3 protocol, errors, config, curve math, safety policy, apply planning |
 | `z13helper-client` | Versioned NDJSON Unix-socket transport |
 | `z13helper` | GTK application, controllers, section views, and background UI services |
 | `z13helperd` | Privileged hardware ownership, persistence, lifecycle, and event dispatch |
@@ -23,7 +23,7 @@ flowchart LR
   GUI --> CORE["z13helper-core"]
   CLI --> CORE
   CLIENT --> CORE
-  CLIENT -->|"v2 NDJSON / AF_UNIX"| DAEMON["z13helperd"]
+  CLIENT -->|"v3 NDJSON / AF_UNIX"| DAEMON["z13helperd"]
   DAEMON --> CORE
   DAEMON --> HW["sysfs · D-Bus · hidraw · input · SMU · EC"]
 ```
@@ -95,7 +95,7 @@ select firmware or direct mode.
   hysteresis applies only to direction reversals and defaults to 3/3. A fresh
   direct-mode install establishes the curve target immediately; subsequent duty
   changes ramp up within one second and down over roughly 2.5 seconds. RPM is
-  separate one-second telemetry, and unchanged PWM duties are not rewritten.
+  separate on-demand telemetry, and unchanged PWM duties are not rewritten.
 - Below 80 W endpoint protection is inactive.
 - No temperature-only 96°C full-speed override exists. CPU and firmware thermal
   throttling remain the final authority.
@@ -114,7 +114,8 @@ The daemon owns adapters for:
 - serialized factory fan-curve retrieval through ASUS WMI mode 3, with PPD and
   the previous desired machine state restored after each query;
 - a single startup `ryzen_smu` MP1 `0x4C` availability probe and cached result;
-- persistent keyboard/lightbar hidraw handles with hotplug relight;
+- persistent keyboard/lightbar hidraw handles, relit one second after inotify
+  reports a new hidraw node in `/dev`;
 - battery thresholds 40–100, a persistent one-time 100% override that restores
   the normal threshold at full charge, full-versus-design battery health
   telemetry, and panel overdrive;
@@ -127,6 +128,23 @@ transition and asks the daemon to persist and write the flattened effective
 hardware value. This policy is independent of profile auto-switching.
 
 Tests use injectable fake roots for sysfs/hwmon/SMU/hidraw/input behavior.
+
+## Idle behavior
+
+Nothing polls while there is nothing to do. Every daemon thread blocks on a
+request, D-Bus signal, input event, or inotify event, with these exceptions:
+
+- direct fan mode samples temperature every 250 ms;
+- a one-time charge or direct fan mode has the daemon observe hardware every
+  10 seconds; otherwise telemetry is read only when a client asks for state, and
+  a reading younger than 900 ms is reused;
+- controller capture wakes only during a lease;
+- a missing hotkey device or system bus is looked for every one to two seconds.
+
+The GUI requests state once per second while its main window is visible, and
+once immediately when the window is shown. Hidden, it waits for daemon and
+UPower events only, retrying either one at most every 15 seconds while it is
+unavailable.
 
 ## GTK threading and views
 
@@ -170,23 +188,26 @@ the main window stack.
 
 Controller capture follows the hardware-access boundary: only `z13helperd`
 opens controller evdev nodes and issues `EVIOCGRAB`; the GUI receives normalized
-protocol-v2 D-pad, left-stick, and A/B actions and touches widgets only on
+protocol-v3 D-pad, left-stick, and A/B actions and touches widgets only on
 GLib's main context.
 The GUI renews a three-second capture lease once per second while the Gamescope
 overlay is visible. Hiding or closing waits 200 ms to consume the dismiss
 release before relinquishing capture, and lease expiry provides crash recovery.
 Touchscreen and touchpad nodes without gamepad buttons are excluded; Steam's
 known virtual gamepad is capture-only. Direction holds repeat after 400 ms at
-120 ms intervals. The reader blocks in `poll(2)` on controller fds and a private
-capture-control socket, waking for real input, lease transitions, repeat
-deadlines, or the two-second hotplug scan. Once a Gamescope capture lease is active, the daemon attaches a small BPF LSM
-program using `CAP_BPF` and `CAP_PERFMON`. During capture it blocks only the
-daemon-derived Steam process tree from reading hidraw device nodes, which
-prevents duplicate PlayStation/Nintendo input without pausing Steam or granting
-capabilities to the GUI. The hidraw major is read from `/proc/devices`, and the
-BPF program uses the kernel `i_rdev` major encoding (`dev >> 20`). The
-controller grab is released first and the BPF map is cleared immediately after;
-the map is also cleared on daemon shutdown. The system unit therefore keeps
+120 ms intervals. The capture thread blocks in `poll(2)` on a private request
+socket. Only during a lease does it also hold controller fds and wake for input,
+repeat deadlines, lease expiry, and a two-second hotplug scan; otherwise no
+controller node is open.
+
+While every controller is grabbed, the daemon attaches a small BPF LSM program
+using `CAP_BPF` and `CAP_PERFMON`. It blocks only the daemon-derived Steam
+process tree from reading hidraw device nodes, which prevents duplicate
+PlayStation/Nintendo input without pausing Steam or granting capabilities to the
+GUI. The hidraw major is read from `/proc/devices`, and the BPF program uses the
+kernel `i_rdev` major encoding (`dev >> 20`). When capture ends for any reason,
+the controllers are closed first and the BPF program is detached immediately
+after, so it costs nothing outside the overlay. The system unit therefore keeps
 `/proc` visible enough to discover Steam and leaves `MemoryDenyWriteExecute` off
 so libbpf can load the LSM program.
 
