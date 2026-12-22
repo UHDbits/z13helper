@@ -1387,7 +1387,6 @@ dependencies = [
  "x11rb",
  "z13helper-client",
  "z13helper-core",
- "zbus",
 ]
 
 [[package]]

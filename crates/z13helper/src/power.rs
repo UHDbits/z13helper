@@ -6,59 +6,125 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gio::prelude::*;
 use z13helper_core::debounce::{
     ConfirmationTimer, DebounceAction, PowerDebouncer, PowerObservation,
 };
 
 use crate::app::AppState;
-use crate::hud;
+use crate::{hud, worker};
 
-/// Start watching power source. The D-Bus owner lives for the UI process and
-/// exits when its bounded GLib delivery channel is closed. While UPower is
-/// unavailable, sysfs is sampled once per backed-off reconnect attempt.
-/// Returns the GTK-thread debouncer that [`on_resume`] must share.
+/// How often sysfs is sampled while UPower, the only change notifier, is away.
+const SYSFS_SAMPLE_SECONDS: u32 = 15;
+
+/// Start watching the power source. Returns the debouncer that [`on_resume`]
+/// must share.
 pub fn start(state: &Rc<AppState>) -> Rc<RefCell<PowerDebouncer>> {
-    // Power state is a snapshot, not an event log. Keep only the newest value
-    // if GTK is temporarily busy.
-    let (tx, rx) = async_channel::bounded::<PowerObservation>(1);
-
-    // Background UPower watcher with a sysfs sample per failed reconnect.
-    let watcher_tx = tx.clone();
-    if let Err(error) = std::thread::Builder::new()
-        .name("z13helper-power".into())
-        .spawn(move || {
-            upower_watch(watcher_tx);
-        })
-    {
-        tracing::error!(%error, "could not start power-source watcher");
-        let _ = tx.force_send(PowerObservation::Unknown);
-    }
-    drop(tx);
-
     let debouncer = Rc::new(RefCell::new(PowerDebouncer::new(
         state.config.borrow().power_source_debounce_ms,
     )));
-    let state = state.clone();
-    let for_resume = debouncer.clone();
-
-    glib::MainContext::default().spawn_local(async move {
-        while let Ok(observation) = rx.recv().await {
-            let now = monotonic_millis();
-            debouncer
-                .borrow_mut()
-                .set_delay(state.config.borrow().power_source_debounce_ms);
-            if let PowerObservation::Known(on_battery) = observation {
-                // Keep manual profile selections associated with the currently
-                // observed source even while auto-switch debounce is pending.
-                state.on_battery.set(on_battery);
-            } else {
-                tracing::debug!("power source is temporarily unknown");
-            }
-            let action = debouncer.borrow_mut().observe(observation, now);
-            handle_debounce_action(&state, &debouncer, action);
-        }
+    let watch = Rc::new(PowerWatch {
+        state: state.clone(),
+        debouncer: debouncer.clone(),
+        sampling: RefCell::new(None),
     });
-    for_resume
+    glib::spawn_future_local(async move {
+        let upower = gio::DBusProxy::for_bus_future(
+            gio::BusType::System,
+            gio::DBusProxyFlags::GET_INVALIDATED_PROPERTIES,
+            None,
+            "org.freedesktop.UPower",
+            "/org/freedesktop/UPower",
+            "org.freedesktop.UPower",
+        )
+        .await;
+        let upower = match upower {
+            Ok(upower) => upower,
+            Err(error) => {
+                tracing::warn!(%error, "no system bus; reading the power source from sysfs");
+                watch.sample_sysfs();
+                return;
+            }
+        };
+        // GIO ends the process with its bus connection unless told otherwise.
+        upower.connection().set_exit_on_close(false);
+        // The owner changes when UPower exits, and again once it is back and
+        // its properties are loaded.
+        for signal in ["g-properties-changed", "notify::g-name-owner"] {
+            let watch = watch.clone();
+            upower.connect_local(signal, false, move |values| {
+                watch.read_upower(&values[0].get().expect("signal emitter"));
+                None
+            });
+        }
+        watch.read_upower(&upower);
+        // The proxy delivers changes for as long as the UI runs.
+        std::future::pending::<()>().await;
+    });
+    debouncer
+}
+
+struct PowerWatch {
+    state: Rc<AppState>,
+    debouncer: Rc<RefCell<PowerDebouncer>>,
+    /// Runs only while UPower is away.
+    sampling: RefCell<Option<glib::SourceId>>,
+}
+
+impl PowerWatch {
+    fn read_upower(self: &Rc<Self>, upower: &gio::DBusProxy) {
+        let on_battery = upower
+            .cached_property("OnBattery")
+            .and_then(|value| value.get::<bool>());
+        if let Some(on_battery) = on_battery {
+            if let Some(timer) = self.sampling.take() {
+                timer.remove();
+            }
+            self.observe(PowerObservation::Known(on_battery));
+        } else if self.sampling.borrow().is_none() {
+            tracing::warn!("UPower unavailable; using sysfs until it returns");
+            self.sample_sysfs();
+        }
+    }
+
+    fn sample_sysfs(self: &Rc<Self>) {
+        let watch = self.clone();
+        let sample = move || {
+            let watch = watch.clone();
+            worker::blocking(sysfs_on_battery, move |on_battery| {
+                // UPower may have returned while sysfs was being read.
+                if watch.sampling.borrow().is_some() {
+                    watch.observe(
+                        on_battery.map_or(PowerObservation::Unknown, PowerObservation::Known),
+                    );
+                }
+            });
+        };
+        sample();
+        let timer = glib::timeout_add_seconds_local(SYSFS_SAMPLE_SECONDS, move || {
+            sample();
+            glib::ControlFlow::Continue
+        });
+        self.sampling.replace(Some(timer));
+    }
+
+    fn observe(&self, observation: PowerObservation) {
+        self.debouncer
+            .borrow_mut()
+            .set_delay(self.state.config.borrow().power_source_debounce_ms);
+        if let PowerObservation::Known(on_battery) = observation {
+            // Keep manual profile selections associated with the currently
+            // observed source even while auto-switch debounce is pending.
+            self.state.on_battery.set(on_battery);
+        } else {
+            tracing::debug!("power source is temporarily unknown");
+        }
+        let action = self
+            .debouncer
+            .borrow_mut()
+            .observe(observation, monotonic_millis());
+        handle_debounce_action(&self.state, &self.debouncer, action);
+    }
 }
 
 fn handle_debounce_action(
@@ -143,122 +209,6 @@ pub fn on_resume(state: &Rc<AppState>, debouncer: &Rc<RefCell<PowerDebouncer>>, 
     handle_debounce_action(state, debouncer, action);
 }
 
-fn upower_watch(tx: async_channel::Sender<PowerObservation>) {
-    let mut reconnect = ReconnectState::default();
-    loop {
-        match upower_session(&tx) {
-            SessionResult::ReceiverClosed => return,
-            SessionResult::Disconnected { established, error } => {
-                let delay = reconnect.next_delay(established);
-                if delay == UPOWER_RETRY_MIN {
-                    tracing::warn!(%error, "UPower unavailable; using sysfs until it returns");
-                } else {
-                    tracing::debug!(%error, ?delay, "UPower still unavailable");
-                }
-                // UPower is the only change notifier, so keep sampling the
-                // read-only fallback until it returns.
-                let observation = sysfs_on_battery()
-                    .map(PowerObservation::Known)
-                    .unwrap_or(PowerObservation::Unknown);
-                if tx.force_send(observation).is_err() {
-                    return;
-                }
-                std::thread::sleep(delay);
-            }
-        }
-    }
-}
-
-const UPOWER_RETRY_MIN: Duration = Duration::from_secs(1);
-const UPOWER_RETRY_MAX: Duration = Duration::from_secs(15);
-
-#[derive(Default)]
-struct ReconnectState {
-    delay: Option<Duration>,
-}
-
-impl ReconnectState {
-    /// Delay before the next UPower attempt. It doubles while UPower stays
-    /// unavailable; an established session starts a fresh outage.
-    fn next_delay(&mut self, established: bool) -> Duration {
-        let delay = match self.delay {
-            Some(delay) if !established => (delay * 2).min(UPOWER_RETRY_MAX),
-            _ => UPOWER_RETRY_MIN,
-        };
-        self.delay = Some(delay);
-        delay
-    }
-}
-
-enum SessionResult {
-    ReceiverClosed,
-    Disconnected { established: bool, error: String },
-}
-
-fn upower_session(tx: &async_channel::Sender<PowerObservation>) -> SessionResult {
-    let conn = match zbus::blocking::Connection::system() {
-        Ok(conn) => conn,
-        Err(error) => {
-            return SessionResult::Disconnected {
-                established: false,
-                error: error.to_string(),
-            };
-        }
-    };
-    let proxy = match zbus::blocking::Proxy::new(
-        &conn,
-        "org.freedesktop.UPower",
-        "/org/freedesktop/UPower",
-        "org.freedesktop.UPower",
-    ) {
-        Ok(proxy) => proxy,
-        Err(error) => {
-            return SessionResult::Disconnected {
-                established: false,
-                error: error.to_string(),
-            };
-        }
-    };
-
-    // Register the signal stream before the one startup read so a transition
-    // cannot be missed between initialization and listening. The read is only
-    // a startup/cache-health check; steady state is PropertiesChanged only.
-    let changed = proxy.receive_property_changed::<bool>("OnBattery");
-    let initial = match proxy.get_property::<bool>("OnBattery") {
-        Ok(value) => value,
-        Err(error) => {
-            return SessionResult::Disconnected {
-                established: false,
-                error: error.to_string(),
-            };
-        }
-    };
-    if tx.force_send(PowerObservation::Known(initial)).is_err() {
-        return SessionResult::ReceiverClosed;
-    }
-
-    for changed in changed {
-        match changed.get() {
-            Ok(value) => {
-                if tx.force_send(PowerObservation::Known(value)).is_err() {
-                    return SessionResult::ReceiverClosed;
-                }
-            }
-            Err(error) => {
-                let _ = tx.force_send(PowerObservation::Unknown);
-                return SessionResult::Disconnected {
-                    established: true,
-                    error: error.to_string(),
-                };
-            }
-        }
-    }
-    SessionResult::Disconnected {
-        established: true,
-        error: "UPower property stream ended".into(),
-    }
-}
-
 fn sysfs_on_battery() -> Option<bool> {
     let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
         return None;
@@ -324,8 +274,7 @@ fn classify_supplies(supplies: &[SupplyReading]) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReconnectState, SupplyReading, classify_supplies};
-    use std::time::Duration;
+    use super::{SupplyReading, classify_supplies};
 
     fn supply(kind: &str, online: Option<&str>, status: Option<&str>) -> SupplyReading {
         SupplyReading {
@@ -334,15 +283,6 @@ mod tests {
             status: status.map(str::to_owned),
             scope: None,
         }
-    }
-
-    #[test]
-    fn reconnect_backs_off_until_a_session_is_established() {
-        let mut state = ReconnectState::default();
-        let delays: Vec<u64> = (0..6).map(|_| state.next_delay(false).as_secs()).collect();
-        assert_eq!(delays, [1, 2, 4, 8, 15, 15]);
-        assert_eq!(state.next_delay(true), Duration::from_secs(1));
-        assert_eq!(state.next_delay(false), Duration::from_secs(2));
     }
 
     #[test]

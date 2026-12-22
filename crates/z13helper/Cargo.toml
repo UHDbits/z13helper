@@ -22,6 +22,5 @@ gdk4 = "0.11.4"
 gtk4-layer-shell = "0.8.0"
 gdk4-x11 = "0.11.4"
 x11rb = "0.14.0"
-zbus.workspace = true
 async-channel = "2.5.0"
 tracing.workspace = true
