@@ -346,37 +346,40 @@ impl ModeView {
 }
 
 struct DisplayView {
-    overdrive: gtk::Switch,
-    row: adw::ActionRow,
+    plugged_in: gtk::ToggleButton,
+    always: gtk::ToggleButton,
 }
 
 impl DisplayView {
     fn add_to(content: &gtk::Box, controls: &Controls) -> Self {
         let (section, ..) = add_section(content, "Display", "computer-symbolic");
-        let overdrive = gtk::Switch::new();
-        // Prevent ActionRow from crushing the switch into a vertical ellipse.
-        overdrive.set_valign(gtk::Align::Center);
-        overdrive.set_halign(gtk::Align::End);
-        overdrive.set_size_request(48, 24);
-        let row = adw::ActionRow::builder().title("Panel overdrive").build();
-        row.add_suffix(&overdrive);
-        row.set_activatable_widget(Some(&overdrive));
-        let group = adw::PreferencesGroup::new();
-        group.add(&row);
-        section.append(&group);
+        let plugged_in = gtk::ToggleButton::with_label("Plugged in");
+        let always = gtk::ToggleButton::with_label("Always");
+        always.set_group(Some(&plugged_in));
+        let choices = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        choices.add_css_class("linked");
+        choices.append(&plugged_in);
+        choices.append(&always);
+        let title = gtk::Label::new(Some("Panel overdrive"));
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        // Not a list row: that would take focus ahead of its buttons.
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row.add_css_class("card");
+        row.add_css_class("display-row");
+        row.append(&title);
+        row.append(&choices);
+        section.append(&row);
 
-        let view = Self { overdrive, row };
+        let view = Self { plugged_in, always };
         view.sync_from(controls.state.config.borrow().panel_overdrive_always_on);
-        let row = view.row.clone();
         let controls = controls.clone();
-        view.overdrive.connect_active_notify(move |switch| {
+        view.always.connect_toggled(move |always| {
             if controls.sync.active() {
                 return;
             }
-            let always_on = switch.is_active();
             let state = &controls.state;
-            state.config.borrow_mut().panel_overdrive_always_on = always_on;
-            row.set_subtitle(overdrive_policy_label(always_on));
+            state.config.borrow_mut().panel_overdrive_always_on = always.is_active();
             state.save_config();
             state.apply_panel_overdrive_policy();
         });
@@ -384,8 +387,12 @@ impl DisplayView {
     }
 
     fn sync_from(&self, always_on: bool) {
-        self.overdrive.set_active(always_on);
-        self.row.set_subtitle(overdrive_policy_label(always_on));
+        let choice = if always_on {
+            &self.always
+        } else {
+            &self.plugged_in
+        };
+        choice.set_active(true);
     }
 }
 
@@ -733,14 +740,6 @@ fn battery_status_label(status: Option<&str>, power_microwatts: Option<u64>) -> 
         || status.into(),
         |power| format!("{status}: {:.1} W", power as f64 / 1_000_000.0),
     )
-}
-
-fn overdrive_policy_label(always_on: bool) -> &'static str {
-    if always_on {
-        "Always on"
-    } else {
-        "Only when plugged in"
-    }
 }
 
 /// Nearest limit the slider stops at.

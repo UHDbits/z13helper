@@ -11,10 +11,7 @@ const STYLE: &str = r#"
   background-image: linear-gradient(to bottom, alpha(currentColor, 0.22), transparent 45%);
   background-color: alpha(currentColor, 0.10);
 }
-switch {
-  min-width: 48px;
-  min-height: 24px;
-}
+.display-row { padding: 10px 14px; }
 .warning { color: #FF8000; }
 .fans-split-view > .sidebar-pane { background-color: transparent; }
 scale.undervolt-scale > value.right { margin-left: 6px; }
@@ -57,7 +54,6 @@ pub fn install_gamescope_scale(scale: f64) {
 .gamescope-ui .editor-button {{ min-width: {:.0}px; min-height: {:.0}px; }}
 .gamescope-ui button {{ min-height: {:.0}px; }}
 .gamescope-ui .gamescope-choice {{ padding: {:.0}px {:.0}px; }}
-.gamescope-ui switch {{ min-width: {:.0}px; min-height: {:.0}px; }}
 .gamescope-ui scale slider {{ min-width: {:.0}px; min-height: {:.0}px; }}
 .gamescope-ui .hud-label {{ font-size: {:.0}px; }}
 "#,
@@ -67,8 +63,6 @@ pub fn install_gamescope_scale(scale: f64) {
         30.0 * scale,
         3.0 * scale,
         5.0 * scale,
-        48.0 * scale,
-        24.0 * scale,
         20.0 * scale,
         20.0 * scale,
         28.0 * scale,

@@ -20,7 +20,7 @@ Some of the features include:
 - **Fans** — firmware-based or direct EC curves (similar to the experimental fan control in G-Helper)
 - **Thermals** — per-profile APU temperature limit (up to 99°C) and optional undervolt
 - **Battery** — charge limit (40–100%) and one-time full-charge override
-- **Display** — panel overdrive policy (always on, or plugged-in only)
+- **Display** — panel overdrive while plugged in, or always
 - **Lighting** — keyboard and lightbar
 - **Gamescope** — resident overlay with gamepad navigation in Gaming Mode
 
