@@ -166,11 +166,6 @@ impl Profile {
             return Err("profile name must not be empty".into());
         }
         if let Some(ppd_profile) = &self.ppd_profile
-            && ppd_profile.trim().is_empty()
-        {
-            return Err("PPD profile must not be empty".into());
-        }
-        if let Some(ppd_profile) = &self.ppd_profile
             && !is_known_ppd_profile(ppd_profile)
         {
             return Err(format!("unknown PPD profile {ppd_profile:?}"));
@@ -206,54 +201,47 @@ impl Profile {
     }
 
     pub fn builtin(id: &str, name: &str) -> Self {
-        let ppd_profile = builtin_ppd(id);
-        let (pl1, pl2, pl3) = stock_ppt(Some(ppd_profile));
+        Self::stock(id.into(), name.into(), true, Some(builtin_ppd(id).into()))
+    }
+
+    fn stock(id: String, name: String, builtin: bool, ppd_profile: Option<String>) -> Self {
+        let (pl1_spl, pl2_sppt, fppt) = stock_ppt(ppd_profile.as_deref());
         Self {
-            id: id.into(),
-            name: name.into(),
-            builtin: true,
-            ppd_profile: Some(ppd_profile.into()),
+            id,
+            name,
+            builtin,
             apply_power_limits: false,
-            pl1_spl: pl1,
-            pl2_sppt: pl2,
-            fppt: pl3,
+            pl1_spl,
+            pl2_sppt,
+            fppt,
             apply_fan_curve: false,
             fan_control_mode: FanControlMode::Firmware,
             fan_hysteresis_up: default_fan_hysteresis(),
             fan_hysteresis_down: default_fan_hysteresis(),
             fan_temperature_average_seconds: default_fan_temperature_average_seconds(),
             unified_fan_control: default_unified_fan_control(),
-            fan_curves: stock_fan_curves(Some(ppd_profile)),
+            fan_curves: stock_fan_curves(ppd_profile.as_deref()),
             factory_fan_curves_loaded: false,
             apply_undervolt: false,
             cpu_co: 0,
             cpu_temp_limit: default_cpu_temp_limit(),
+            ppd_profile,
         }
     }
 
     /// Restore the profile's stock PPT preview, fan curves, and undervolt.
     /// Built-ins also restore their original PPD selection.
-    pub fn factory_defaults(&mut self) {
+    pub fn factory_defaults(&self) -> Self {
         if self.builtin {
-            self.ppd_profile = Some(builtin_ppd(&self.id).into());
+            Self::builtin(&self.id, &self.name)
+        } else {
+            Self::stock(
+                self.id.clone(),
+                self.name.clone(),
+                false,
+                self.ppd_profile.clone(),
+            )
         }
-        let ppd_profile = self.ppd_profile.as_deref();
-        let (pl1, pl2, pl3) = stock_ppt(ppd_profile);
-        self.apply_power_limits = false;
-        self.pl1_spl = pl1;
-        self.pl2_sppt = pl2;
-        self.fppt = pl3;
-        self.apply_fan_curve = false;
-        self.fan_control_mode = FanControlMode::Firmware;
-        self.fan_hysteresis_up = default_fan_hysteresis();
-        self.fan_hysteresis_down = default_fan_hysteresis();
-        self.fan_temperature_average_seconds = default_fan_temperature_average_seconds();
-        self.unified_fan_control = default_unified_fan_control();
-        self.fan_curves = stock_fan_curves(ppd_profile);
-        self.factory_fan_curves_loaded = false;
-        self.apply_undervolt = false;
-        self.cpu_co = 0;
-        self.cpu_temp_limit = default_cpu_temp_limit();
     }
 }
 
@@ -273,8 +261,22 @@ mod tests {
         profile.apply_undervolt = true;
         profile.cpu_co = -20;
         profile.cpu_temp_limit = 80;
-        profile.factory_defaults();
-        assert_eq!(profile, Profile::builtin("silent", "Silent"));
+        assert_eq!(
+            profile.factory_defaults(),
+            Profile::builtin("silent", "Silent")
+        );
+    }
+
+    #[test]
+    fn factory_defaults_keep_a_custom_profile_and_its_ppd_selection() {
+        let mut profile = Profile::builtin("turbo", "Turbo");
+        profile.id = "custom-1".into();
+        profile.name = "Custom 1".into();
+        profile.builtin = false;
+        let stock = profile.clone();
+        profile.pl1_spl = 10;
+        profile.cpu_co = -20;
+        assert_eq!(profile.factory_defaults(), stock);
     }
 
     #[test]

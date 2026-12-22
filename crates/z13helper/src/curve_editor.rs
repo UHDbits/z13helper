@@ -386,25 +386,10 @@ fn adjust_authored_point(
     temp_delta: i32,
     pwm_delta_percent: i32,
 ) -> bool {
-    if idx >= POINT_COUNT {
-        return false;
-    }
-
     let before = *curve;
-    curve[idx][0] = curve[idx][0]
-        .saturating_add(temp_delta)
-        .clamp(curve::TEMP_MIN, curve::TEMP_MAX);
-    let pwm_step = if pwm_delta_percent >= 0 {
-        curve::percent_to_pwm(pwm_delta_percent)
-    } else {
-        curve::percent_to_pwm(pwm_delta_percent.saturating_neg())
-    };
-    curve[idx][1] = if pwm_delta_percent >= 0 {
-        curve[idx][1].saturating_add(pwm_step)
-    } else {
-        curve[idx][1].saturating_sub(pwm_step)
-    }
-    .clamp(curve::PWM_MIN, curve::PWM_MAX);
+    // `enforce_curve` clamps both values to the authoring range.
+    curve[idx][0] += temp_delta;
+    curve[idx][1] += pwm_delta_percent.signum() * curve::percent_to_pwm(pwm_delta_percent.abs());
     curve::enforce_curve(curve, idx);
     *curve != before
 }

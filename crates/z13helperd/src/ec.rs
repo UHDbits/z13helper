@@ -207,101 +207,68 @@ pub struct LinuxPortIo {
 
 impl LinuxPortIo {
     pub fn acquire() -> io::Result<Self> {
-        #[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
-        {
-            // SAFETY: ioperm is called for exactly the two mailbox ports. The
-            // service unit grants CAP_SYS_RAWIO and no other device capability.
-            if unsafe { libc::ioperm(DATA_PORT.into(), 2, 1) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self {
-                _ioperm_granted: (),
-            })
+        // SAFETY: ioperm is called for exactly the two mailbox ports. The
+        // service unit grants CAP_SYS_RAWIO and no other device capability.
+        if unsafe { libc::ioperm(DATA_PORT.into(), 2, 1) } != 0 {
+            return Err(io::Error::last_os_error());
         }
-        #[cfg(not(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64"))))]
-        {
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "port I/O is supported only on Linux x86",
-            ))
-        }
+        Ok(Self {
+            _ioperm_granted: (),
+        })
+    }
+}
+
+/// Reject every port `acquire` did not request access to.
+fn check_port(port: u16) -> io::Result<()> {
+    if matches!(port, DATA_PORT | COMMAND_STATUS_PORT) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "port is outside the EC mailbox",
+        ))
     }
 }
 
 impl PortIo for LinuxPortIo {
     fn read_u8(&mut self, port: u16) -> io::Result<u8> {
-        #[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
-        {
-            let value: u8;
-            // SAFETY: acquire() granted this process access to both accepted
-            // ports, and the match prevents access outside that pair.
-            if !matches!(port, DATA_PORT | COMMAND_STATUS_PORT) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "port is outside the EC mailbox",
-                ));
-            }
-            unsafe {
-                core::arch::asm!(
-                    "in al, dx",
-                    in("dx") port,
-                    out("al") value,
-                    options(nomem, nostack, preserves_flags)
-                );
-            }
-            Ok(value)
+        check_port(port)?;
+        let value: u8;
+        // SAFETY: acquire() granted this process access to both accepted
+        // ports, and the check above prevents access outside that pair.
+        unsafe {
+            core::arch::asm!(
+                "in al, dx",
+                in("dx") port,
+                out("al") value,
+                options(nomem, nostack, preserves_flags)
+            );
         }
-        #[cfg(not(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64"))))]
-        {
-            let _ = port;
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "port I/O is supported only on Linux x86",
-            ))
-        }
+        Ok(value)
     }
 
     fn write_u8(&mut self, port: u16, value: u8) -> io::Result<()> {
-        #[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
-        {
-            if !matches!(port, DATA_PORT | COMMAND_STATUS_PORT) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "port is outside the EC mailbox",
-                ));
-            }
-            // SAFETY: acquire() granted access and the port was restricted
-            // above. The instruction has no memory side effects.
-            unsafe {
-                core::arch::asm!(
-                    "out dx, al",
-                    in("dx") port,
-                    in("al") value,
-                    options(nomem, nostack, preserves_flags)
-                );
-            }
-            Ok(())
+        check_port(port)?;
+        // SAFETY: acquire() granted access and the port was restricted
+        // above. The instruction has no memory side effects.
+        unsafe {
+            core::arch::asm!(
+                "out dx, al",
+                in("dx") port,
+                in("al") value,
+                options(nomem, nostack, preserves_flags)
+            );
         }
-        #[cfg(not(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64"))))]
-        {
-            let _ = (port, value);
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "port I/O is supported only on Linux x86",
-            ))
-        }
+        Ok(())
     }
 }
 
 impl Drop for LinuxPortIo {
     fn drop(&mut self) {
-        #[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
-        {
-            // SAFETY: revoking the same range is always safe. There is no
-            // useful recovery action if the kernel rejects revocation.
-            unsafe {
-                libc::ioperm(DATA_PORT.into(), 2, 0);
-            }
+        // SAFETY: revoking the same range is always safe. There is no
+        // useful recovery action if the kernel rejects revocation.
+        unsafe {
+            libc::ioperm(DATA_PORT.into(), 2, 0);
         }
     }
 }

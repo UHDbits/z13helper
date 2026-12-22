@@ -85,24 +85,6 @@ fn check(change: impl FnOnce(&mut ApplyRequest)) -> Result<(), String> {
     request.validate()
 }
 
-fn validate_lighting_color(value: &str) -> Result<(), String> {
-    let color = value.strip_prefix('#').unwrap_or(value);
-    if color.len() == 6 && color.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Ok(())
-    } else {
-        Err(format!(
-            "lighting color must contain six hexadecimal digits, got {value:?}"
-        ))
-    }
-}
-
-fn validate_lighting_mode(value: &str) -> Result<(), String> {
-    match value {
-        "static" | "breathe" | "cycle" | "rainbow" | "strobe" => Ok(()),
-        _ => Err(format!("unsupported lighting mode {value:?}")),
-    }
-}
-
 fn parse_lighting(args: &[String]) -> Result<(String, LightingState), String> {
     expect_arity("lighting", args, 2..=4)?;
     let device = args[0].clone();
@@ -117,8 +99,6 @@ fn parse_lighting(args: &[String]) -> Result<(String, LightingState), String> {
     }
 
     let color = args.get(2).map(String::as_str).unwrap_or("FFFFFF");
-    validate_lighting_mode(mode)?;
-    validate_lighting_color(color)?;
     let brightness = args
         .get(3)
         .map(|value| parse_i32_in_range(value, "lighting brightness", LIGHTING_BRIGHTNESS_RANGE))

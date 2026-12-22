@@ -450,10 +450,14 @@ pub fn present(state: &Rc<AppState>, parent: &impl IsA<gtk::Window>) {
     let restored_toast = toast_overlay.clone();
     let restore_factory = Rc::new(move || {
         let id = state_def.editing_profile_id();
-        let Some(mut restored) = state_def.config.borrow().find(&id).cloned() else {
+        let Some(restored) = state_def
+            .config
+            .borrow()
+            .find(&id)
+            .map(Profile::factory_defaults)
+        else {
             return;
         };
-        restored.factory_defaults();
         let Some(token) = state_def.begin_profile_operation(&id) else {
             return;
         };

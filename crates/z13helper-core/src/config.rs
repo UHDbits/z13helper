@@ -357,8 +357,7 @@ impl Config {
         self.validate()?;
         let parent = parent_dir(path);
         fs::create_dir_all(parent)?;
-        let had_existing = reject_unexpected_path(path, "config")?;
-        if had_existing {
+        if reject_unexpected_path(path, "config")? {
             let current = read_regular(path)?;
             let backup_base = path.with_extension("json.bak");
             let backup_destination = backup_destination(&backup_base)?;
@@ -370,12 +369,8 @@ impl Config {
         }
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
-        let temporary = write_unique_sibling(&temp_base(path), &bytes).map_err(ConfigError::Io)?;
-        if let Err(error) = rename(&temporary, path) {
-            return Err(ConfigError::Io(error));
-        }
-        sync_parent(path)?;
-        Ok(())
+        rename(&write_unique_sibling(&temp_base(path), &bytes)?, path)?;
+        Ok(sync_parent(path)?)
     }
 
     pub fn find(&self, id: &str) -> Option<&Profile> {
