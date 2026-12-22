@@ -758,6 +758,8 @@ impl Backend {
         state: LightingState,
     ) -> Result<(), DaemonError> {
         self.persistence.require_writable()?;
+        // Refuse before the transaction, so a refusal is not "compensated".
+        crate::aura::validate(&state).map_err(DaemonError::Rejected)?;
         let previous = self.persisted.clone();
         let previous_device_state = previous
             .state
@@ -1727,6 +1729,55 @@ mod tests {
         backend.persisted.state.devices = Some(HashMap::from([("keyboard".into(), state)]));
         backend.restore_lighting();
         assert!(!backend.persisted.state.degraded);
+    }
+
+    #[test]
+    fn invalid_lighting_is_refused_before_anything_is_written_or_saved() {
+        let root = std::env::temp_dir().join(format!(
+            "z13helper-lighting-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let device = root.join("sys/class/hidraw/hidraw0/device");
+        fs::create_dir_all(&device).unwrap();
+        fs::create_dir_all(root.join("dev")).unwrap();
+        fs::write(device.join("uevent"), "HID_ID=0003:00000B05:00001A30").unwrap();
+        fs::write(device.join("report_descriptor"), [0x85, 0x5d]).unwrap();
+        let node = root.join("dev/hidraw0");
+        fs::write(&node, []).unwrap();
+        let mut backend = test_backend(PersistedState::default(), memory_store());
+        backend.hardware.aura = crate::aura::AuraDevices::new(root.join("sys"), root.join("dev"));
+
+        let off = LightingState::default();
+        let mut set = |state: LightingState| {
+            let result = backend.set_lighting("keyboard".into(), state);
+            assert!(!backend.persisted.state.degraded);
+            result.is_ok()
+        };
+        assert!(!set(LightingState {
+            enabled: true,
+            mode: "statik".into(),
+            color: "FF0000".into(),
+            color2: "000000".into(),
+            brightness: 3,
+            ..off.clone()
+        }));
+        assert!(!set(LightingState {
+            mode: "x".repeat(65_000),
+            ..off.clone()
+        }));
+        assert!(fs::read(&node).unwrap().is_empty());
+        // What `z13helperctl lighting keyboard off` and the GUI's Off send.
+        assert!(set(off.clone()));
+        assert!(set(LightingState {
+            mode: "static".into(),
+            color: "FF0000".into(),
+            color2: "000000".into(),
+            speed: "normal".into(),
+            brightness: 3,
+            ..off
+        }));
+        let _ = fs::remove_dir_all(root);
     }
 
     fn armoury_fixture(root: &std::path::Path, watts: i32) {

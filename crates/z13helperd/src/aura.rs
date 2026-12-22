@@ -141,6 +141,25 @@ fn apply_to_writer(writer: &mut impl Write, state: &LightingState) -> Result<(),
     write_reports(writer, &reports)
 }
 
+/// Rejects values no device can show. A state that is off keeps them for
+/// later, so there they are checked too but may also be left empty.
+pub fn validate(state: &LightingState) -> Result<(), String> {
+    let mut lit = state.clone();
+    if !state.enabled {
+        lit.enabled = true;
+        for (value, default) in [
+            (&mut lit.mode, "static"),
+            (&mut lit.color, "000000"),
+            (&mut lit.color2, "000000"),
+        ] {
+            if value.is_empty() {
+                *value = default.into();
+            }
+        }
+    }
+    encode_reports(&lit).map(drop)
+}
+
 fn encode_reports(state: &LightingState) -> Result<Vec<[u8; 64]>, String> {
     let mut reports = vec![
         report(&[REPORT_ID, 0xB9]),
