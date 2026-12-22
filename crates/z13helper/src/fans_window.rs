@@ -531,8 +531,13 @@ impl FansWindow {
     }
 
     fn connect_fans(self: &Rc<Self>) {
+        // Direct mode runs the custom curve and is invalid without one, so
+        // each switch takes the other along.
         let this = self.clone();
         self.fans.enabled.connect_toggled(move |toggle| {
+            if !toggle.is_active() {
+                this.fans.direct.set_active(false);
+            }
             this.fans.sync_curves();
             this.edit
                 .apply(|profile| profile.apply_fan_curve = toggle.is_active());
@@ -545,6 +550,9 @@ impl FansWindow {
         });
         let this = self.clone();
         self.fans.direct.connect_toggled(move |toggle| {
+            if toggle.is_active() {
+                this.fans.enabled.set_active(true);
+            }
             this.fans.sync_direct();
             this.edit.apply(|profile| {
                 profile.fan_control_mode = if toggle.is_active() {
