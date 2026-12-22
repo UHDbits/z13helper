@@ -25,3 +25,8 @@ libc = "0.2.189"
 signal-hook = "0.4.4"
 tracing = "0.1.44"
 zbus = "5.18.0"
+
+# A crashed thread must end the daemon: systemd then returns the fans to
+# firmware control and restarts it, instead of leaving them unattended.
+[profile.release]
+panic = "abort"
