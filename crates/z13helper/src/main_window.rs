@@ -515,7 +515,9 @@ impl LightingView {
             self.lit.replace(lighting.clone());
         }
         self.modes.set_selected(lighting_mode_index(lighting));
-        if let Ok(color) = gtk::gdk::RGBA::parse(format!("#{}", lighting.color)) {
+        if let Ok(color) =
+            gtk::gdk::RGBA::parse(format!("#{}", lighting.color.trim_start_matches('#')))
+        {
             self.color.set_rgba(&color);
         }
         self.speed

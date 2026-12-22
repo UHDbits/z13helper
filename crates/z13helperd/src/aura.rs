@@ -206,16 +206,16 @@ fn write_reports(writer: &mut impl Write, reports: &[[u8; 64]]) -> Result<(), St
 }
 
 fn parse_color(value: &str) -> Result<[u8; 3], String> {
-    let value = value.trim_start_matches('#');
-    if value.len() != 6 {
-        return Err("Aura colors must contain six hexadecimal digits".into());
+    let digits = value.strip_prefix('#').unwrap_or(value);
+    // from_str_radix alone would accept a leading sign.
+    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Aura color must contain six hexadecimal digits, got {value:?}"
+        ));
     }
-    let number = u32::from_str_radix(value, 16).map_err(|_| "invalid Aura color".to_owned())?;
-    Ok([
-        ((number >> 16) & 0xff) as u8,
-        ((number >> 8) & 0xff) as u8,
-        (number & 0xff) as u8,
-    ])
+    let number = u32::from_str_radix(digits, 16).map_err(|error| error.to_string())?;
+    let [_, red, green, blue] = number.to_be_bytes();
+    Ok([red, green, blue])
 }
 
 fn mode_byte(mode: &str) -> Result<u8, String> {
@@ -245,7 +245,10 @@ mod tests {
     #[test]
     fn colors_and_modes_validate() {
         assert_eq!(parse_color("FF8000").unwrap(), [255, 128, 0]);
-        assert!(parse_color("black").is_err());
+        assert_eq!(parse_color("#FF8000").unwrap(), [255, 128, 0]);
+        for invalid in ["black", "yellow", "+F8000", "##F800"] {
+            assert!(parse_color(invalid).is_err(), "{invalid}");
+        }
         assert_eq!(mode_byte("rainbow").unwrap(), 3);
         assert_eq!(speed_byte("fast").unwrap(), 0xF5);
     }
