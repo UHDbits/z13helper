@@ -217,7 +217,9 @@ impl CurveEditor {
                 cr.set_dash(&[], 0.0);
                 let label = format!("{now}°C");
                 if let Ok(ext) = cr.text_extents(&label) {
-                    let label_x = (now_x - ext.width() / 2.0).min(w - ext.width() - 4.0);
+                    let label_x = (now_x - ext.width() / 2.0)
+                        .min(w - ext.width() - 4.0)
+                        .max(left);
                     cr.move_to(label_x, top - 6.0);
                     let _ = cr.show_text(&label);
                 }
