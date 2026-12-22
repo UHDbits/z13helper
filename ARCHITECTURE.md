@@ -33,7 +33,9 @@ the GTK process additionally reads `/sys/class/power_supply` read-only as a
 UPower fallback. The socket is `/run/z13helper/z13helperd.sock`, owned by
 `root:z13helper`. Requests carry a protocol version and stable wire error codes;
 the client and daemon use bounded socket I/O timeouts, and the daemon enforces a
-bounded request line size.
+bounded request line size. The daemon must acknowledge a command within
+10 seconds; an acknowledged one then has 45 seconds, enough for an apply whose
+PPT writes are retried and rolled back.
 Complete applies are serialized so the last successful request wins.
 
 ## State ownership
@@ -46,11 +48,12 @@ The daemon atomically persists the last desired `ApplyRequest` alongside its
 flattened machine state at `/var/lib/z13helper/state.json`. On first boot
 without that file, it observes the PPD-selected policy and leaves direct EC
 mode released. On every confirmed power-source transition, including the first
-after GUI startup, the GUI re-applies its active profile if the daemon reports
-a different profile label, so a lost state file is repaired. Startup and resume
+after GUI startup, the GUI re-applies its active profile if the daemon is
+running a different request, so a lost state file is repaired. Startup and resume
 restore fan protection before high power, followed by undervolt, the persistent
-battery policy, panel overdrive, and lighting. Around suspend the daemon records
-the pre-sleep power source, reapplies the complete request on resume, and
+battery policy, panel overdrive, and lighting. The daemon holds a logind delay
+lock, so suspend waits until direct fan control is released. It records the
+pre-sleep power source, reapplies the complete request on resume, and
 notifies the GUI when AC/battery changed so source-specific profile and panel
 policies are reconciled immediately. The stored battery
 limit remains the normal slider value; a separate one-time flag temporarily
@@ -82,7 +85,8 @@ rollback without dropping safety fan protection; incomplete rollback sets
 ## Fan policy
 
 Profiles carry two authored eight-point curves, directional hysteresis, and
-select firmware or direct mode.
+select firmware or direct mode. Direct mode needs a custom curve, so the editor
+switches the two together.
 
 - At 80 W and above, unless the confirmed Advanced override is enabled, a temporary
   hardware copy locks point 7 to 80°C and at least 80% PWM and point 8 to 90°C
@@ -102,7 +106,8 @@ select firmware or direct mode.
 
 EC automatic-mode release is the first startup action and occurs before suspend,
 on sensor failure, repeated EC errors, failed restore, normal shutdown, and the
-restricted systemd `ExecStopPost` recovery path.
+restricted systemd `ExecStopPost` recovery path. Release builds abort on panic,
+so a crashed thread takes that path and is restarted too.
 
 ## Hardware adapters
 
@@ -141,18 +146,24 @@ request, D-Bus signal, input event, or inotify event, with these exceptions:
 - controller capture wakes only during a lease;
 - a missing hotkey device or system bus is looked for every one to two seconds.
 
-The GUI requests state once per second while its main window is visible, and
-once immediately when the window is shown. Hidden, it waits for daemon and
-UPower events only, retrying either one at most every 15 seconds while it is
-unavailable.
+The GUI requests state once per second while the main or Fans + Power window is
+visible, and once immediately when either is shown; one reading feeds both.
+Hidden, it waits for daemon and UPower events only. While the daemon is away it
+retries at most every 15 seconds, and while UPower is away it samples sysfs
+every 15 seconds.
 
 ## GTK threading and views
 
 The GTK crate separates application orchestration, background services, and UI
 sections. Named views expose reconciliation behavior and share one depth-based
-`SyncGuard`, so daemon refreshes cannot trigger write callbacks. Socket and
-D-Bus calls run through `worker::blocking`; GTK widgets are touched only after
-the result returns to the GLib main context.
+`SyncGuard`, so daemon refreshes cannot trigger write callbacks. Socket calls
+run through `worker::blocking`, and D-Bus uses GIO's asynchronous calls; GTK
+widgets are touched only after the result returns to the GLib main context.
+Edits in Fans + Power change the config at once and are saved and applied
+200 ms after the last one.
+
+`tracing` events go to GLib's log: warnings and errors reach the journal or the
+terminal, and `G_MESSAGES_DEBUG=all` shows the rest.
 
 The 368-pixel-wide, non-resizable main window derives its height from the
 compact controls, keeping Silent, Balanced, Turbo, and Fans + Power fully
