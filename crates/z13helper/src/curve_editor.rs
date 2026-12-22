@@ -17,6 +17,7 @@ pub struct CurveEditor {
     selected: Rc<Cell<usize>>,
     muted: Rc<Cell<bool>>,
     high_power_protection: Rc<Cell<bool>>,
+    temperature: Rc<Cell<Option<i32>>>,
     changed: Rc<RefCell<Option<ChangedCallback>>>,
 }
 
@@ -38,6 +39,7 @@ impl CurveEditor {
             selected: Rc::new(Cell::new(0)),
             muted: Rc::new(Cell::new(false)),
             high_power_protection: Rc::new(Cell::new(false)),
+            temperature: Rc::new(Cell::new(None)),
             changed: Rc::new(RefCell::new(None)),
         };
         this.update_accessibility();
@@ -73,6 +75,13 @@ impl CurveEditor {
         self.high_power_protection.set(enabled);
         self.update_accessibility();
         self.area.queue_draw();
+    }
+
+    /// Marks the current temperature on the chart, or nothing when unknown.
+    pub fn set_temperature(&self, temperature: Option<i32>) {
+        if self.temperature.replace(temperature) != temperature {
+            self.area.queue_draw();
+        }
     }
 
     pub fn set_changed(&self, callback: impl Fn(Curve) + 'static) {
@@ -127,6 +136,7 @@ impl CurveEditor {
         let selected = self.selected.clone();
         let muted = self.muted.clone();
         let high_power_protection = self.high_power_protection.clone();
+        let temperature = self.temperature.clone();
         self.area.set_draw_func(move |area, cr, width, height| {
             let w = width as f64;
             let h = height as f64;
@@ -194,6 +204,24 @@ impl CurveEditor {
             set_color(&foreground, 0.72);
             cr.move_to(left + cw / 2.0 - 12.0, h - 4.0);
             let _ = cr.show_text("°C");
+
+            // Current temperature, labelled in the free space above the plot.
+            if let Some(now) = temperature.get() {
+                let now_x = x(now.clamp(curve::TEMP_MIN, curve::TEMP_MAX));
+                set_color(&foreground, 0.72);
+                cr.set_line_width(1.5);
+                cr.set_dash(&[4.0, 4.0], 0.0);
+                cr.move_to(now_x, top);
+                cr.line_to(now_x, top + ch);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+                let label = format!("{now}°C");
+                if let Ok(ext) = cr.text_extents(&label) {
+                    let label_x = (now_x - ext.width() / 2.0).min(w - ext.width() - 4.0);
+                    cr.move_to(label_x, top - 6.0);
+                    let _ = cr.show_text(&label);
+                }
+            }
 
             let authored = *curve.borrow();
             let points = curve_for_display(&authored, high_power_protection.get());

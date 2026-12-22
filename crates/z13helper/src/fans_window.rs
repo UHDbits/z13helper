@@ -230,6 +230,13 @@ impl FansWindow {
     }
 
     fn show_status(&self, result: &Result<WireStatus, DaemonError>) {
+        let temperature = result
+            .as_ref()
+            .ok()
+            .and_then(|status| status.telemetry.temperature_c);
+        for curve in &self.fans.curves {
+            curve.set_temperature(temperature);
+        }
         let status = match result {
             Ok(status) => status,
             Err(error) => {
