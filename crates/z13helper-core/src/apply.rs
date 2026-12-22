@@ -62,7 +62,8 @@ pub fn set_fans(daemon: &mut impl Daemon, request: &ApplyRequest) -> Result<(), 
 ///
 /// PPD selects the firmware policy first. For high-power requests, fan
 /// protection is installed before custom PPT. For safe requests, power is
-/// lowered before fan protection is relaxed.
+/// lowered before fan protection is relaxed. PPT is written no more often than
+/// needed: overlapping SMU and BIOS updates are suspected of hanging the machine.
 pub fn apply_request(
     daemon: &mut impl Daemon,
     request: &ApplyRequest,
@@ -84,6 +85,12 @@ pub fn apply_request(
         if let Some(limits) = limits {
             tdp_warning = daemon.tdp_set(limits, PptCheck::Held)?;
         }
+    } else if request.fan_curves.is_some() && request.fan_mode == FanControlMode::Direct {
+        // Direct mode writes only the EC, so PPT set before it stays set.
+        if let Some(limits) = limits {
+            tdp_warning = daemon.tdp_set(limits, PptCheck::Held)?;
+        }
+        set_fans(daemon, request)?;
     } else {
         // Power must be down before fans relax, but need not outlast the
         // BIOS yet: the write after the fans waits for that.
@@ -292,6 +299,23 @@ mod tests {
             assert!(fan < last_tdp, "{calls:?}");
             assert!(calls[last_tdp].ends_with("Held"), "{calls:?}");
         }
+    }
+
+    #[test]
+    fn direct_fans_need_only_one_held_power_write_before_them() {
+        // Direct mode writes the EC, not the ASUS WMI that resets PPT.
+        let mut request = request(60);
+        request.fan_mode = FanControlMode::Direct;
+        let mut daemon = RecordingDaemon::default();
+        apply_request(&mut daemon, &request).unwrap();
+        let calls = daemon.calls.into_inner();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[0].starts_with("ppd:"), "{calls:?}");
+        assert!(
+            calls[1].starts_with("tdp:") && calls[1].ends_with("Held"),
+            "{calls:?}"
+        );
+        assert_eq!(calls[2], "direct-fans:60");
     }
 
     #[test]

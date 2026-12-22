@@ -25,7 +25,11 @@ const STRIX_HALO_SLOW_LIMIT_PM_TABLE_OFFSET: usize = 4 * size_of::<f32>();
 const STRIX_HALO_APU_SLOW_LIMIT_PM_TABLE_OFFSET: usize = 6 * size_of::<f32>();
 const STRIX_HALO_TCTL_PM_TABLE_OFFSET: usize = 22 * size_of::<f32>();
 const STRIX_HALO_POWER_LIMIT_SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
-const STRIX_HALO_POWER_LIMIT_SETTLE_INTERVAL: Duration = Duration::from_millis(25);
+// ryzen_smu refreshes the PM table with an SMU mailbox command on every read.
+// It shares no lock with amdgpu or the BIOS, which use the SMU at the same
+// time, so read no more often than verification needs.
+const STRIX_HALO_POWER_LIMIT_SETTLE_INTERVAL: Duration = Duration::from_millis(100);
+const STRIX_HALO_POWER_LIMIT_HOLD_INTERVAL: Duration = Duration::from_millis(250);
 // The BIOS lands asus-armoury PPT writes in the SMU up to ~1.2 s later, so
 // limits must hold this long before an apply counts as verified.
 const STRIX_HALO_POWER_LIMIT_HOLD: Duration = Duration::from_millis(1500);
@@ -455,6 +459,7 @@ impl Sysfs {
                     STRIX_HALO_POWER_LIMIT_SETTLE_TIMEOUT,
                     hold,
                     STRIX_HALO_POWER_LIMIT_SETTLE_INTERVAL,
+                    STRIX_HALO_POWER_LIMIT_HOLD_INTERVAL,
                 )
             },
             // Fast alone dropping again after a resend is a firmware cap
@@ -532,13 +537,17 @@ fn strix_halo_expected(state: TdpState) -> [i32; 4] {
     [state.pl2_sppt, state.fppt, state.pl1_spl, state.apu_sppt]
 }
 
+/// Wait up to `timeout` for the limits, then check that they last for `hold`.
+/// A firmware rewrite stays in place, so sparse reads still catch it; the last
+/// one always comes after the hold ends.
 fn poll_smu_power_limits(
     mut read_actual: impl FnMut() -> Result<[f32; 4], String>,
     expected: [i32; 4],
     capped_fast_ok: bool,
     timeout: Duration,
     hold: Duration,
-    interval: Duration,
+    settle_interval: Duration,
+    hold_interval: Duration,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let held_until = loop {
@@ -552,10 +561,10 @@ fn poll_smu_power_limits(
         if Instant::now() >= deadline {
             return Err(error);
         }
-        thread::sleep(interval);
+        thread::sleep(settle_interval);
     };
     while Instant::now() < held_until {
-        thread::sleep(interval);
+        thread::sleep(hold_interval);
         read_actual()
             .and_then(|actual| verify_smu_power_limits(actual, expected, capped_fast_ok))?;
     }
@@ -1052,6 +1061,7 @@ mod tests {
             Duration::from_secs(5),
             Duration::ZERO,
             Duration::ZERO,
+            Duration::ZERO,
         );
         assert_eq!((result, reads), (Ok(()), 3));
     }
@@ -1075,9 +1085,34 @@ mod tests {
             Duration::from_millis(10),
             Duration::from_secs(5),
             Duration::ZERO,
+            Duration::ZERO,
         )
         .unwrap_err();
         assert!(error.contains("firmware reports [86, 70, 18]"), "{error}");
+    }
+
+    #[test]
+    fn smu_power_limit_hold_reads_sparsely_and_once_more_after_it_ends() {
+        // Every PM-table read is an SMU mailbox command, so the hold must not
+        // run at the settle cadence, yet still has to catch a late revert.
+        let started = Instant::now();
+        let hold = Duration::from_millis(60);
+        let mut reads = Vec::new();
+        poll_smu_power_limits(
+            || {
+                reads.push(started.elapsed());
+                Ok([71.0, 70.0, 52.0, 71.0])
+            },
+            [71, 70, 52, 71],
+            false,
+            Duration::from_secs(5),
+            hold,
+            Duration::ZERO,
+            Duration::from_millis(20),
+        )
+        .unwrap();
+        assert!(reads.len() <= 4, "{reads:?}");
+        assert!(*reads.last().unwrap() >= hold, "{reads:?}");
     }
 
     #[test]

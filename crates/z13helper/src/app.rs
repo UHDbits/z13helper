@@ -1,6 +1,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use libadwaita as adw;
@@ -18,6 +19,8 @@ use crate::{main_window, power, subscribe, worker};
 type ControllerActivation = (glib::WeakRef<gtk4::Widget>, Rc<dyn Fn()>);
 type ActiveProfileListener = Rc<dyn Fn(&AppState)>;
 type StatusListener = Rc<dyn Fn(&Result<WireStatus, DaemonError>)>;
+
+const SELECTION_SETTLE: Duration = Duration::from_millis(300);
 
 /// UI-owned state. The client is cloneable; every daemon call is moved to a
 /// worker thread by the individual views.
@@ -38,6 +41,8 @@ pub struct AppState {
     /// Views fed from daemon state, every second while a window shows it.
     status_listeners: RefCell<Vec<StatusListener>>,
     status_timer: Cell<Option<glib::SourceId>>,
+    /// Runs while a newly selected profile waits to be applied.
+    selection_timer: Cell<Option<glib::SourceId>>,
     reading_status: Cell<bool>,
     last_status: RefCell<Option<Result<WireStatus, DaemonError>>>,
     pub gamescope: Option<Rc<Gamescope>>,
@@ -92,6 +97,7 @@ impl AppState {
             fans_window_visible: Cell::new(false),
             status_listeners: RefCell::new(Vec::new()),
             status_timer: Cell::new(None),
+            selection_timer: Cell::new(None),
             reading_status: Cell::new(false),
             last_status: RefCell::new(None),
             gamescope,
@@ -350,6 +356,19 @@ impl AppState {
         );
     }
 
+    /// Apply the active profile once the selection has settled, so clicking
+    /// past a profile does not run it.
+    pub fn apply_active_soon(self: &Rc<Self>) {
+        let state = self.clone();
+        let timer = glib::timeout_add_local_once(SELECTION_SETTLE, move || {
+            state.selection_timer.take();
+            state.apply_active();
+        });
+        if let Some(superseded) = self.selection_timer.replace(Some(timer)) {
+            superseded.remove();
+        }
+    }
+
     /// Apply the active profile. Requests are serialized and the latest one is
     /// queued while an apply is in flight.
     pub fn apply_active(self: &Rc<Self>) {
@@ -404,6 +423,10 @@ impl AppState {
     }
 
     fn start_apply(self: &Rc<Self>, token: ApplyToken) {
+        // This apply already carries the newest selection.
+        if let Some(timer) = self.selection_timer.take() {
+            timer.remove();
+        }
         let profile = self.config.borrow().find(&token.id).cloned();
         let disable_high_power = self.config.borrow().disable_high_power_fan_protection;
         let client = self.client.clone();

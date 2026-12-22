@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use z13helper_core::apply::{Daemon, PptCheck, apply_request, set_fans};
 use z13helper_core::curve::{
@@ -20,6 +22,10 @@ use crate::sysfs::Sysfs;
 const MAX_WARNINGS: usize = 32;
 const MAX_WARNING_CHARS: usize = 1024;
 const MAX_FACTORY_CURVE_PROFILES: usize = 8;
+/// The BIOS rewrites power limits through the SMU for ~3 s after a platform
+/// profile change. Starting another change meanwhile is the suspected cause of
+/// an SMU hang that took down the GPU and the whole machine.
+const PLATFORM_PROFILE_SETTLE: Duration = Duration::from_secs(3);
 static SYSTEM_BUS: std::sync::Mutex<Option<zbus::blocking::Connection>> =
     std::sync::Mutex::new(None);
 const BATTERY_LIMIT_RANGE: std::ops::RangeInclusive<i32> = 40..=100;
@@ -51,6 +57,7 @@ pub struct PlatformHardware {
     undervolt_available: bool,
     ppd_profiles: Vec<String>,
     ppd_profile: Option<String>,
+    platform_profile_changed_at: Option<Instant>,
     direct_release_failure: Option<String>,
 }
 
@@ -85,6 +92,7 @@ impl PlatformHardware {
                 undervolt_available,
                 ppd_profiles,
                 ppd_profile,
+                platform_profile_changed_at: None,
                 direct_release_failure: None,
             },
             probe,
@@ -186,12 +194,28 @@ impl PlatformHardware {
         proxy(&connection, NAME).map_err(|error| error.to_string())
     }
 
-    fn ppd_set_blocking(profile: &str) -> Result<(), String> {
-        Self::forget_system_bus(Self::ppd_proxy().and_then(|proxy| {
+    /// Select a PPD profile, first letting the BIOS finish with the previous
+    /// platform-profile change. PPD ignores a selection that changes nothing,
+    /// so that one neither waits nor delays the next.
+    fn select_ppd(&mut self, profile: &str) -> Result<(), String> {
+        let changes = self.ppd_profile.as_deref() != Some(profile);
+        if changes {
+            thread::sleep(platform_profile_wait(
+                self.platform_profile_changed_at.map(|at| at.elapsed()),
+            ));
+        }
+        let result = Self::forget_system_bus(Self::ppd_proxy().and_then(|proxy| {
             proxy
                 .set_property("ActiveProfile", profile)
                 .map_err(|error| error.to_string())
-        }))
+        }));
+        if changes {
+            // A failed selection may still have reached the firmware.
+            self.platform_profile_changed_at = Some(Instant::now());
+        }
+        result?;
+        self.ppd_profile = Some(profile.into());
+        Ok(())
     }
 
     fn read_ppd() -> Result<(Vec<String>, Option<String>), String> {
@@ -249,8 +273,7 @@ impl Daemon for PlatformHardware {
                 "power-profiles-daemon is unavailable; PPD selection was not applied".into(),
             ));
         }
-        Self::ppd_set_blocking(profile).map_err(DaemonError::Rejected)?;
-        self.ppd_profile = Some(profile.into());
+        self.select_ppd(profile).map_err(DaemonError::Rejected)?;
         Ok(None)
     }
 
@@ -457,6 +480,13 @@ impl Backend {
         self.persistence.require_writable()?;
         self.hardware.refresh_ppd();
         self.prevalidate(&request)?;
+        // Logged before any write, so that a hang can be traced to an apply.
+        let started = Instant::now();
+        tracing::info!(
+            profile = request.profile_label(),
+            ppd = request.ppd_profile.as_deref(),
+            "applying profile"
+        );
         let previous_persisted = self.persisted.clone();
         let previous = self.persisted.desired.clone();
         self.hardware.set_fan_policy(
@@ -556,6 +586,10 @@ impl Backend {
             self.observe();
             return Err(DaemonError::Protocol(error));
         }
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "profile applied"
+        );
         Ok(ApplyResponse {
             generation: self.persisted.state.generation,
             warnings,
@@ -576,7 +610,7 @@ impl Backend {
         &mut self,
         ppd_profiles: Vec<String>,
     ) -> Result<HashMap<String, [Curve; 2]>, DaemonError> {
-        let ppd_profiles = normalize_factory_curve_profiles(ppd_profiles)?;
+        let mut ppd_profiles = normalize_factory_curve_profiles(ppd_profiles)?;
         if ppd_profiles.is_empty() {
             return Err(DaemonError::Rejected(
                 "at least one PPD profile is required".into(),
@@ -604,13 +638,15 @@ impl Backend {
 
         let previous = self.persisted.desired.clone();
         let original_ppd = self.hardware.ppd_profile.clone();
+        query_current_profile_last(&mut ppd_profiles, original_ppd.as_deref());
         let restore_plan = factory_query_restore_plan(previous, original_ppd)?;
 
         let query = (|| {
             let mut curves = HashMap::new();
             for profile in ppd_profiles {
-                PlatformHardware::ppd_set_blocking(&profile).map_err(DaemonError::Rejected)?;
-                self.hardware.ppd_profile = Some(profile.clone());
+                self.hardware
+                    .select_ppd(&profile)
+                    .map_err(DaemonError::Rejected)?;
                 let factory = self
                     .hardware
                     .sysfs
@@ -639,13 +675,12 @@ impl Backend {
                 // established by this repository. It intentionally
                 // normalizes to PPD's stock table; preserving arbitrary
                 // externally-owned five-node PPT values remains unproven.
-                PlatformHardware::ppd_set_blocking(&original_ppd)
+                self.hardware
+                    .select_ppd(&original_ppd)
                     .and_then(|_| self.hardware.sysfs.set_tdp(tdp, PptCheck::Held))
-                    .map_err(DaemonError::Rejected)
                     // Stock fast PPT (<= 86 W) sits at or below the observed firmware cap.
-                    .map(|_| {
-                        self.hardware.ppd_profile = Some(original_ppd);
-                    })
+                    .map(|_| ())
+                    .map_err(DaemonError::Rejected)
             }
         };
 
@@ -1355,6 +1390,19 @@ fn factory_query_restore_plan(
     Ok(FactoryQueryRestore::PpdStock { profile, tdp })
 }
 
+/// How long a platform-profile change must still wait, given the time since the
+/// previous one.
+fn platform_profile_wait(since_change: Option<Duration>) -> Duration {
+    since_change.map_or(Duration::ZERO, |elapsed| {
+        PLATFORM_PROFILE_SETTLE.saturating_sub(elapsed)
+    })
+}
+
+/// Ending on the running profile leaves nothing to switch back afterwards.
+fn query_current_profile_last(profiles: &mut [String], current: Option<&str>) {
+    profiles.sort_by_key(|profile| current == Some(profile.as_str()));
+}
+
 fn effective_battery_limit(one_time_charge: bool, normal_limit: Option<i32>) -> Option<i32> {
     one_time_charge.then_some(100).or(normal_limit)
 }
@@ -1424,9 +1472,9 @@ mod tests {
     use super::{
         Backend, FactoryQueryRestore, MAX_WARNINGS, PersistenceMode, PlatformHardware, StateWriter,
         effective_battery_limit, factory_query_restore_plan, firmware_transition, loaded_state,
-        normalize_factory_curve_profiles, one_time_charge_is_complete, power_source_changed,
-        push_warning, stock_tdp, validate_factory_curve_query_power, validate_fan_release_power,
-        validate_manual_undervolt,
+        normalize_factory_curve_profiles, one_time_charge_is_complete, platform_profile_wait,
+        power_source_changed, push_warning, query_current_profile_last, stock_tdp,
+        validate_factory_curve_query_power, validate_fan_release_power, validate_manual_undervolt,
     };
     use crate::aura::AuraDevices;
     use crate::direct_runtime::DirectRuntime;
@@ -1438,6 +1486,7 @@ mod tests {
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use z13helper_core::curve::Curve;
     use z13helper_core::error::DaemonError;
     use z13helper_core::profile::{FanControlMode, Profile};
@@ -1461,6 +1510,30 @@ mod tests {
 
     fn transition_curve() -> Curve {
         [[20, 100]; 8]
+    }
+
+    #[test]
+    fn platform_profile_changes_wait_out_the_previous_one() {
+        let settle = super::PLATFORM_PROFILE_SETTLE;
+        let ms = Duration::from_millis;
+        assert_eq!(platform_profile_wait(None), Duration::ZERO);
+        assert_eq!(platform_profile_wait(Some(Duration::ZERO)), settle);
+        assert_eq!(platform_profile_wait(Some(settle - ms(1))), ms(1));
+        assert_eq!(platform_profile_wait(Some(settle)), Duration::ZERO);
+        assert_eq!(platform_profile_wait(Some(settle * 2)), Duration::ZERO);
+    }
+
+    #[test]
+    fn factory_query_ends_on_the_running_profile() {
+        let profiles = || ["balanced", "performance", "power-saver"].map(String::from);
+        let mut queried = profiles();
+        query_current_profile_last(&mut queried, Some("balanced"));
+        assert_eq!(queried, ["performance", "power-saver", "balanced"]);
+        for current in [None, Some("custom")] {
+            let mut queried = profiles();
+            query_current_profile_last(&mut queried, current);
+            assert_eq!(queried, profiles());
+        }
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1510,6 +1583,7 @@ mod tests {
                 undervolt_available: false,
                 ppd_profiles: Vec::new(),
                 ppd_profile: None,
+                platform_profile_changed_at: None,
                 direct_release_failure: None,
             },
             persisted,

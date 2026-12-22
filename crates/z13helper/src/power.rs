@@ -193,10 +193,11 @@ fn on_confirmed_transition(state: &Rc<AppState>, on_battery: bool) {
     }
 }
 
-/// Make `id` the active profile and apply it if that changed anything.
+/// Make `id` the active profile and, if that changed anything, apply it as
+/// soon as the selection settles.
 pub fn select_profile(state: &Rc<AppState>, id: &str) {
     if state.activate_profile(id) {
-        state.apply_active();
+        state.apply_active_soon();
     }
 }
 

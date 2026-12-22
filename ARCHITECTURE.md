@@ -70,10 +70,11 @@ For an ordinary or lower-power apply:
 2. Lower/write optional PPT before relaxing prior high-power fan protection.
    PPT goes to asus-armoury (clamped to its firmware range), then exactly to
    the SMU, and the PM table must show the new limits.
-3. Install firmware or direct fan control, then reassert PPT: ASUS fan-mode
-   WMI writes make the BIOS reapply its own PPT table. The PM-table limits must
-   now hold for 1.5 s, since the BIOS applies armoury writes asynchronously and
-   may overwrite them.
+3. Install firmware fan control, then reassert PPT: ASUS fan-mode WMI writes
+   make the BIOS reapply its own PPT table. Direct mode writes only the EC, so
+   there step 2 is the only PPT write. After the last write, the PM-table limits
+   must hold for 1.5 s, since the BIOS applies armoury writes asynchronously
+   and may overwrite them.
 4. Restore the requested 80–99°C APU thermal limit through paired Strix Halo
    Tctl/cHTC SMU commands and verify the effective PM-table value.
 5. Restore the requested undervolt offset last.
@@ -82,6 +83,21 @@ When raising PL1 to 80 W or above, step 3 moves before the power write. A fan-se
 failure abandons the power increase. If a later step fails, the daemon attempts
 rollback without dropping safety fan protection; incomplete rollback sets
 `degraded` and records warnings in `DaemonState`.
+
+### SMU traffic
+
+`ryzen_smu`, amdgpu, and the BIOS all use the SMU without a common lock, and a
+hung SMU takes the GPU and then the whole machine down with it. Rapid profile
+switching has been followed by such a hang, so the daemon keeps overlap low:
+
+- A platform-profile change waits until 3 s after the previous one, the time the
+  BIOS spends rewriting limits. This covers applies, rollbacks, and factory
+  fan-curve queries, which end on the running profile to save one change.
+- Each PM-table read is an SMU mailbox command, so verification reads every
+  100 ms until the limits appear and every 250 ms while they must hold.
+- Every apply is logged before its first write and again when it succeeds.
+
+The GUI applies a newly selected profile 300 ms after the last selection.
 
 ## Fan policy
 

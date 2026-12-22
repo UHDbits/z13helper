@@ -51,6 +51,9 @@ require execution outside a restricted sandbox.
 - Prevalidate a complete request before touching hardware and serialize applies.
 - Selecting a base chooses the profile through power-profiles-daemon over D-Bus
   and restores its measured five-value stock PPT table.
+- Change the platform profile only through `PlatformHardware::select_ppd`, which
+  spaces changes 3 s apart, and keep SMU commands (PM-table reads included) few:
+  overlapping firmware updates are suspected of hanging the machine.
 - PPD is independent. Reject unknown selections; warn and continue if PPD is
   absent.
 - At 80 W or above PL1, confirm target fan protection before raising power;
