@@ -2,7 +2,7 @@
 
 use crate::curve::{Curve, fan_protection_required};
 use crate::error::DaemonError;
-use crate::profile::{FanControlMode, stock_fan_curves};
+use crate::profile::{FanControlMode, default_cpu_temp_limit, stock_fan_curves};
 use crate::protocol::{ApplyRequest, TdpState};
 
 /// Hardware operations owned by `z13helperd`.
@@ -96,7 +96,10 @@ pub fn apply_request(
             daemon.undervolt_set(offset)?;
         }
     } else {
-        warnings.push("ryzen_smu is unavailable; APU temperature limit was not applied".into());
+        // Every request carries a limit; only a chosen one is worth a warning.
+        if request.cpu_temp_limit != default_cpu_temp_limit() {
+            warnings.push("ryzen_smu is unavailable; APU temperature limit was not applied".into());
+        }
         if request.undervolt.is_some() {
             warnings.push("ryzen_smu is unavailable; undervolt was not applied".into());
         }
@@ -312,6 +315,21 @@ mod tests {
             .position(|call| call == "undervolt:-10")
             .unwrap();
         assert!(temperature < undervolt);
+    }
+
+    #[test]
+    fn missing_ryzen_smu_is_reported_only_for_settings_that_need_it() {
+        let mut request = request(60);
+        let warnings = |request: &ApplyRequest| {
+            apply_request(&mut RecordingDaemon::default(), request)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(warnings(&request), 0);
+        request.cpu_temp_limit = 88;
+        assert_eq!(warnings(&request), 1);
+        request.undervolt = Some(-10);
+        assert_eq!(warnings(&request), 2);
     }
 
     #[test]
