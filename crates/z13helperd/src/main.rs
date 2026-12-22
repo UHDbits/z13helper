@@ -446,6 +446,7 @@ fn main() -> Result<()> {
     spawn_resume_watcher(sleep_tx);
     let mut relight_at = None::<Instant>;
     let mut awake_wanted = true;
+    let mut sleep_lock = None;
     tracing::info!(
         socket = SOCKET_PATH,
         protocol = PROTOCOL_VERSION,
@@ -535,7 +536,11 @@ fn main() -> Result<()> {
             }
         };
         while let Ok(event) = sleep_rx.try_recv() {
-            awake_wanted = event == SleepEvent::Resumed;
+            awake_wanted = matches!(event, SleepEvent::Resumed);
+            sleep_lock = match event {
+                SleepEvent::Sleeping(lock) => lock,
+                SleepEvent::Resumed => None,
+            };
             let Some(barrier) = next_barrier(&shared.lifecycle, awake_wanted, None) else {
                 continue;
             };
@@ -550,7 +555,11 @@ fn main() -> Result<()> {
                     broadcast(&shared.subscribers, event(DaemonEventKind::StateChanged));
                     continue;
                 }
-                ExecutorEvent::Suspended => false,
+                ExecutorEvent::Suspended => {
+                    // Fans are back under firmware control: let logind suspend.
+                    drop(sleep_lock.take());
+                    false
+                }
                 ExecutorEvent::Resumed(on_battery) => {
                     if on_battery.is_some() {
                         let event = DaemonEvent {
@@ -565,6 +574,10 @@ fn main() -> Result<()> {
             if let Some(barrier) = next_barrier(&shared.lifecycle, awake_wanted, Some(resumed)) {
                 start_barrier(barrier);
             }
+        }
+        if lifecycle_is_active(&shared.lifecycle) {
+            // No suspend is being prepared, or preparing it failed.
+            drop(sleep_lock.take());
         }
         let mut fds = vec![wake::readable(&listener), wake::readable(&wake_reader)];
         fds.extend(hidraw_watch.as_ref().map(wake::readable));

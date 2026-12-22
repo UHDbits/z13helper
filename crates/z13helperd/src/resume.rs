@@ -1,9 +1,12 @@
 use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+use zbus::zvariant::OwnedFd;
+
+#[derive(Debug)]
 pub enum SleepEvent {
-    Sleeping,
+    /// Dropping the lock lets logind suspend; without one it does not wait.
+    Sleeping(Option<OwnedFd>),
     Resumed,
 }
 
@@ -29,13 +32,16 @@ fn watch_sleep(sender: &SyncSender<SleepEvent>) -> zbus::Result<()> {
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
     )?;
-    for message in proxy.receive_signal("PrepareForSleep")? {
+    let signals = proxy.receive_signal("PrepareForSleep")?;
+    let mut lock = delay_sleep(&proxy);
+    for message in signals {
         let Ok((sleeping,)) = message.body().deserialize::<(bool,)>() else {
             continue;
         };
         let event = if sleeping {
-            SleepEvent::Sleeping
+            SleepEvent::Sleeping(lock.take())
         } else {
+            lock = delay_sleep(&proxy);
             SleepEvent::Resumed
         };
         if sender.send(event).is_err() {
@@ -44,4 +50,21 @@ fn watch_sleep(sender: &SyncSender<SleepEvent>) -> zbus::Result<()> {
         crate::wake::notify();
     }
     Err(zbus::Error::Failure("system bus connection closed".into()))
+}
+
+/// Make logind wait, by default up to 5 s, before each suspend. Otherwise the
+/// system could sleep before direct fan control is released.
+fn delay_sleep(proxy: &zbus::blocking::Proxy) -> Option<OwnedFd> {
+    proxy
+        .call(
+            "Inhibit",
+            &(
+                "sleep",
+                "z13helper",
+                "Releasing direct fan control",
+                "delay",
+            ),
+        )
+        .inspect_err(|error| tracing::warn!(%error, "suspend will not wait for fan release"))
+        .ok()
 }
