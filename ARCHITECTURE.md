@@ -121,6 +121,9 @@ switches the two together.
 - No temperature-only 96°C full-speed override exists. CPU and firmware thermal
   throttling remain the final authority.
 
+The systemd unit waits for tuned and tuned-ppd, when they are used, and then 5 s
+more, so the boot restore does not overlap their platform-profile change.
+
 EC automatic-mode release is the first startup action and occurs before suspend,
 on sensor failure, repeated EC errors, failed restore, normal shutdown, and the
 restricted systemd `ExecStopPost` recovery path. Release builds abort on panic,

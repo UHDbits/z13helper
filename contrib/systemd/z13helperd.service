@@ -3,6 +3,10 @@ Description=z13helper hardware control daemon
 Documentation=https://github.com/UHDbits/z13helper#readme
 ConditionPathExists=/sys/class/dmi/id/product_name
 After=systemd-sysusers.service
+# tuned sets the platform profile while it starts. Doing that while the daemon
+# writes power limits is suspected of hanging the machine at boot. Do not add
+# power-profiles-daemon: it starts after multi-user.target, which is a cycle.
+After=tuned.service tuned-ppd.service
 StartLimitIntervalSec=60s
 StartLimitBurst=5
 
@@ -10,6 +14,8 @@ StartLimitBurst=5
 Type=simple
 User=root
 Group=z13helper
+# Lets the firmware finish the profile change after tuned reports ready.
+ExecStartPre=/usr/bin/sleep 5
 ExecStart=/usr/libexec/z13helperd
 RuntimeDirectory=z13helper
 RuntimeDirectoryMode=0750

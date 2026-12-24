@@ -824,6 +824,20 @@ mod tests {
     }
 
     #[test]
+    fn system_unit_starts_after_tuned_without_a_boot_cycle() {
+        let unit = include_str!("../../../contrib/systemd/z13helperd.service");
+        let after: Vec<_> = unit
+            .lines()
+            .filter_map(|line| line.strip_prefix("After="))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert!(after.contains(&"tuned.service"));
+        assert!(after.contains(&"tuned-ppd.service"));
+        // It starts after multi-user.target, which wants this unit.
+        assert!(!after.contains(&"power-profiles-daemon.service"));
+    }
+
+    #[test]
     fn system_unit_grants_only_required_bpf_capabilities() {
         let unit = include_str!("../../../contrib/systemd/z13helperd.service");
         assert!(unit.contains("CAP_SYS_RAWIO CAP_BPF CAP_PERFMON"));

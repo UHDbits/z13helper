@@ -228,7 +228,13 @@ in
         description = "z13helper hardware control daemon";
         documentation = [ "https://github.com/UHDbits/z13helper#readme" ];
         wantedBy = [ "multi-user.target" ];
-        after = [ "systemd-sysusers.service" ];
+        # Keep in step with contrib/systemd/z13helperd.service, which explains
+        # the tuned ordering and the delay.
+        after = [
+          "systemd-sysusers.service"
+          "tuned.service"
+          "tuned-ppd.service"
+        ];
         unitConfig = {
           ConditionPathExists = "/sys/class/dmi/id/product_name";
           StartLimitIntervalSec = "60s";
@@ -238,6 +244,7 @@ in
           Type = "simple";
           User = "root";
           Group = "z13helper";
+          ExecStartPre = "${pkgs.coreutils}/bin/sleep 5";
           ExecStart = "${cfg.package}/libexec/z13helperd";
           ExecStopPost = "${cfg.package}/libexec/z13helperd --release-ec";
           RuntimeDirectory = "z13helper";
