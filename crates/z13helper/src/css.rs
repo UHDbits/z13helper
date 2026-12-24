@@ -12,6 +12,8 @@ const STYLE: &str = r#"
   background-color: alpha(currentColor, 0.10);
 }
 .display-row { padding: 10px 14px; }
+/* Linked buttons overlap by 1px, which traps Up and Down focus between them. */
+.display-row .linked > button { margin: 0; }
 .warning { color: #FF8000; }
 .fans-split-view > .sidebar-pane { background-color: transparent; }
 scale.undervolt-scale > value.right { margin-left: 6px; }
